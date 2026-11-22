@@ -1,414 +1,372 @@
-#include <iostream>
-#include <thread>
-#include <chrono>
-
-#include <arpa/inet.h>
-#include <errno.h>
-#include <stdio.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <sys/un.h>
-#include <signal.h>
-
-#include <opencv2/calib3d.hpp>
-
-// Includes common necessary includes for development using depthai library
 #include "depthai/depthai.hpp"
-#include "deque"
-#include "unordered_map"
-#include "unordered_set"
-
-#define CAM_W 640
-#define CAM_H 400
-#define PAIR_DIST_SQ 9
-
-struct MyPoint2d {
-    double x = 0;
-    double y = 0;
-    MyPoint2d() {}
-    MyPoint2d(double px, double py) {
-        x = px;
-        y = py;
-    }
-};
-
-double big_buf[12*1024/sizeof(double)];
-bool gogogo = true;
-
-void sig_func(int sig) {
-    gogogo = false;
+#include "navbridge/config.hpp"
+#include "navbridge/posix.hpp"
+#include "navbridge/sensors.hpp"
+#include "preview.hpp"
+#include "stereo_pair.hpp"
+#include "calibration_report.hpp"
+#include <csignal>
+#include <iostream>
+#include <map>
+#include <opencv2/calib3d.hpp>
+#include <set>
+#include <thread>
+using namespace navbridge;
+static volatile sig_atomic_t running = 1;
+static void stop(int) { running = 0; }
+template <class T> uint64_t stamp(const T &t) {
+    auto n = std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    return n > 0 ? uint64_t(n) : 0;
 }
-
-void calc_rect_cam_intri(dai::CalibrationHandler calibData, double* f, double* cx, double* cy) {
-    auto l_intrinsics = calibData.getCameraIntrinsics(dai::CameraBoardSocket::CAM_B, 640, 400);
-    float data[9];
-    int i = -1;
-    for (auto row : l_intrinsics) {
-        for (auto val : row) {
-            data[++i] = val;
+static void intrinsics(dai::CalibrationHandler &c, double &f, double &cx, double &cy,
+                       double &baseline, TrackerGeometry &geometry) {
+    auto lm = c.getCameraIntrinsics(dai::CameraBoardSocket::CAM_B, 640, 400),
+         rm = c.getCameraIntrinsics(dai::CameraBoardSocket::CAM_C, 640, 400);
+    auto ext = c.getCameraExtrinsics(dai::CameraBoardSocket::CAM_B, dai::CameraBoardSocket::CAM_C);
+    cv::Mat l(3, 3, CV_64F), r(3, 3, CV_64F), rot(3, 3, CV_64F), t(3, 1, CV_64F);
+    for (int i = 0; i < 3; ++i) {
+        t.at<double>(i) = ext[i][3];
+        for (int j = 0; j < 3; ++j) {
+            l.at<double>(i, j) = lm[i][j];
+            r.at<double>(i, j) = rm[i][j];
+            rot.at<double>(i, j) = ext[i][j];
         }
     }
-    cv::Mat l_m = cv::Mat(3, 3, CV_32FC1, data);
-
-    auto r_intrinsics = calibData.getCameraIntrinsics(dai::CameraBoardSocket::CAM_C, 640, 400);
-    i = -1;
-    for (auto row : r_intrinsics) {
-        for (auto val : row) {
-            data[++i] = val;
-        }
-    }
-    cv::Mat r_m = cv::Mat(3, 3, CV_32FC1, data);
-
-    auto l_d = calibData.getDistortionCoefficients(dai::CameraBoardSocket::CAM_B);
-    auto r_d = calibData.getDistortionCoefficients(dai::CameraBoardSocket::CAM_C);
-    auto extrinsics = calibData.getCameraExtrinsics(dai::CameraBoardSocket::CAM_B, dai::CameraBoardSocket::CAM_C);
-
-    cv::Mat r = (cv::Mat_<double>(3,3) << extrinsics[0][0], extrinsics[0][1], extrinsics[0][2], extrinsics[1][0], extrinsics[1][1], extrinsics[1][2], extrinsics[2][0], extrinsics[2][1], extrinsics[2][2]);
-    cv::Mat t = (cv::Mat_<double>(3,1) << extrinsics[0][3], extrinsics[1][3], extrinsics[2][3]);
     cv::Mat r1, r2, p1, p2, q;
-    cv::stereoRectify(l_m, l_d, r_m, r_d, cv::Size(640, 400), r, t, r1, r2, p1, p2, q, cv::CALIB_ZERO_DISPARITY, 0);
-
-    std::cout << "P1\n" << p1 << "\nP2\n" << p2 << "\n";
-
-    *f = p1.at<double>(0, 0);
-    *cx = p1.at<double>(0, 2);
-    *cy = p1.at<double>(1, 2);
+    cv::stereoRectify(l, c.getDistortionCoefficients(dai::CameraBoardSocket::CAM_B), r,
+                      c.getDistortionCoefficients(dai::CameraBoardSocket::CAM_C),
+                      cv::Size(640, 400), rot, t, r1, r2, p1, p2, q, cv::CALIB_ZERO_DISPARITY, 0);
+    f = p1.at<double>(0, 0);
+    cx = p1.at<double>(0, 2);
+    cy = p1.at<double>(1, 2);
+    geometry = {r1, r2, p1, p2};
+    baseline =
+        c.getBaselineDistance(dai::CameraBoardSocket::CAM_B, dai::CameraBoardSocket::CAM_C, false) *
+        0.01;
+    if (!std::isfinite(f) || f <= 0 || baseline <= 0)
+        throw std::runtime_error("invalid stereo calibration");
+    std::cout << "rectified f=" << f << " cx=" << cx << " cy=" << cy << " baseline_m=" << baseline
+              << '\n';
+    std::cout << "rectification R1=" << r1 << " R2=" << r2 << '\n';
 }
-
 int main(int argc, char **argv) {
-    bool imu_ok = false;
-    int ccc=0;
-    enum DEV_TYPE {OAK_D, OAK_D_PRO} dev_type;
-
-    struct sigaction act;
-    memset(&act, 0, sizeof(act));
-    act.sa_handler = sig_func;
-    sigaction(SIGINT, &act, NULL);
-
-    struct sockaddr_un ipc_local_addr, imu_addr, features_addr;
-    memset(&ipc_local_addr, 0, sizeof(struct sockaddr_un));
-    ipc_local_addr.sun_family = AF_UNIX;
-    strcpy(ipc_local_addr.sun_path, "/tmp/chobits_2222");
-    int ipc_sock = socket(AF_UNIX, SOCK_DGRAM, 0);
-    unlink("/tmp/chobits_2222");
-    bind(ipc_sock, (struct sockaddr*)&ipc_local_addr, sizeof(ipc_local_addr));
-    memset(&imu_addr, 0, sizeof(struct sockaddr_un));
-    imu_addr.sun_family = AF_UNIX;
-    strcpy(imu_addr.sun_path, "/tmp/chobits_imu");
-    memset(&features_addr, 0, sizeof(struct sockaddr_un));
-    features_addr.sun_family = AF_UNIX;
-    strcpy(features_addr.sun_path, "/tmp/chobits_features");
-
-    // Create pipeline
-    dai::Pipeline pipeline;
-
-    // Define sources and outputs
-    auto monoLeft = pipeline.create<dai::node::MonoCamera>();
-    auto monoRight = pipeline.create<dai::node::MonoCamera>();
-    auto featureTrackerLeft = pipeline.create<dai::node::FeatureTracker>();
-    auto featureTrackerRight = pipeline.create<dai::node::FeatureTracker>();
-    auto imu = pipeline.create<dai::node::IMU>();
-
-    auto xoutTrackedFeaturesLeft = pipeline.create<dai::node::XLinkOut>();
-    auto xoutTrackedFeaturesRight = pipeline.create<dai::node::XLinkOut>();
-    auto depth = pipeline.create<dai::node::StereoDepth>();
-    auto xout_disp = pipeline.create<dai::node::XLinkOut>();
-    auto xout_imu = pipeline.create<dai::node::XLinkOut>();
-
-    xoutTrackedFeaturesLeft->setStreamName("trackedFeaturesLeft");
-    xoutTrackedFeaturesRight->setStreamName("trackedFeaturesRight");
-    xout_disp->setStreamName("disparity");
-    xout_imu->setStreamName("imu");
-
-    // Properties
-    monoLeft->setResolution(dai::MonoCameraProperties::SensorResolution::THE_400_P);
-    monoLeft->setCamera("left");
-    monoLeft->setFps(20);
-    monoRight->setResolution(dai::MonoCameraProperties::SensorResolution::THE_400_P);
-    monoRight->setCamera("right");
-    monoRight->setFps(20);
-
-    featureTrackerLeft->initialConfig.setNumTargetFeatures(16*5);
-    featureTrackerRight->initialConfig.setNumTargetFeatures(16*5);
-    /*dai::RawFeatureTrackerConfig config = featureTrackerLeft->initialConfig.get();
-    config.cornerDetector.numMaxFeatures = 100;
-    featureTrackerLeft->initialConfig.set(config);
-    config = featureTrackerRight->initialConfig.get();
-    config.cornerDetector.numMaxFeatures = 100;
-    featureTrackerRight->initialConfig.set(config);*/
-    // By default the least mount of resources are allocated
-    // increasing it improves performance when optical flow is enabled
-    featureTrackerLeft->setHardwareResources(2, 2);
-    featureTrackerRight->setHardwareResources(2, 2);
-
-    depth->setDefaultProfilePreset(dai::node::StereoDepth::PresetMode::HIGH_ACCURACY);
-    depth->initialConfig.setMedianFilter(dai::MedianFilter::KERNEL_5x5);
-    depth->setLeftRightCheck(true);
-    depth->setExtendedDisparity(false);
-    depth->setSubpixel(false);
-    depth->setDepthAlign(dai::RawStereoDepthConfig::AlgorithmControl::DepthAlign::RECTIFIED_LEFT);
-    depth->setAlphaScaling(0);
-
-    // enable ACCELEROMETER_RAW at 500 hz rate
-    imu->enableIMUSensor(dai::IMUSensor::ACCELEROMETER, 125);
-    // enable GYROSCOPE_RAW at 400 hz rate
-    imu->enableIMUSensor(dai::IMUSensor::GYROSCOPE_CALIBRATED, 100);
-    // it's recommended to set both setBatchReportThreshold and setMaxBatchReports to 20 when integrating in a pipeline with a lot of input/output connections
-    // above this threshold packets will be sent in batch of X, if the host is not blocked and USB bandwidth is available
-    imu->setBatchReportThreshold(1);
-    // maximum number of IMU packets in a batch, if it's reached device will block sending until host can receive it
-    // if lower or equal to batchReportThreshold then the sending is always blocking on device
-    // useful to reduce device's CPU load  and number of lost packets, if CPU load is high on device side due to multiple nodes
-    imu->setMaxBatchReports(10);
-
-    // Linking
-    monoLeft->out.link(depth->left);
-    depth->rectifiedLeft.link(featureTrackerLeft->inputImage);
-    featureTrackerLeft->outputFeatures.link(xoutTrackedFeaturesLeft->input);
-
-    monoRight->out.link(depth->right);
-    depth->rectifiedRight.link(featureTrackerRight->inputImage);
-    featureTrackerRight->outputFeatures.link(xoutTrackedFeaturesRight->input);
-
-    depth->disparity.link(xout_disp->input);
-    imu->out.link(xout_imu->input);
-
-    // Connect to device and start pipeline
-    dai::Device device(pipeline);
-
-    std::cout << "Usb speed: " << device.getUsbSpeed() << "\n";
-    std::cout << "Device name: " << device.getDeviceName() << " Product name: " << device.getProductName() << "\n";
-    if (device.getDeviceName() == "OAK-D") dev_type = OAK_D; else dev_type = OAK_D_PRO;
-
-    dai::CalibrationHandler calibData = device.readCalibration2();
-    double f, cx, cy;
-    calc_rect_cam_intri(calibData, &f, &cx, &cy);
-    double l_inv_k11 = 1.0 / f;
-    double l_inv_k13 = -cx / f;
-    double l_inv_k22 = 1.0 / f;
-    double l_inv_k23 = -cy / f;
-    double r_inv_k11 = 1.0 / f;
-    double r_inv_k13 = -cx / f;
-    double r_inv_k22 = 1.0 / f;
-    double r_inv_k23 = -cy / f;
-
-    //device.setLogOutputLevel(dai::LogLevel::DEBUG);
-    //device.setLogLevel(dai::LogLevel::DEBUG);
-
-    // Output queues used to receive the results
-    auto outputFeaturesLeftQueue = device.getOutputQueue("trackedFeaturesLeft", 1, false);
-    auto outputFeaturesRightQueue = device.getOutputQueue("trackedFeaturesRight", 1, false);
-    auto disp_queue = device.getOutputQueue("disparity", 1, false);
-    auto imuQueue = device.getOutputQueue("imu", 5, false);
-
-    int l_seq = -1, r_seq = -2, disp_seq = -3;
-    std::vector<std::uint8_t> disp_frame;
-    std::vector<dai::TrackedFeature> l_features, r_features;
-    std::map<int, MyPoint2d> l_prv_features, r_prv_features;
-    std::map<int, dai::Point2f> r_cur_features;
-    std::chrono::time_point<std::chrono::steady_clock, std::chrono::steady_clock::duration> features_tp, prv_features_tp;
-    std::map<int, int> lr_id_mapping;
-
-    // Clear queue events
-    //jakaskerl suggest remove this line
-    //https://discuss.luxonis.com/d/3484-getqueueevent-takes-much-additional-time/7
-    //device.getQueueEvents();
-
-    while(gogogo) {
-        auto q_name = device.getQueueEvent();
-
-        if (q_name == "trackedFeaturesLeft") {
-            auto data = outputFeaturesLeftQueue->get<dai::TrackedFeatures>();
-            l_features = data->trackedFeatures;
-            l_seq = data->getSequenceNum();
-            features_tp = data->getTimestampDevice();
-            //std::cout << "l ft " << l_seq << " latency:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - features_tp).count() << " ms\n";
-        } else if (q_name == "trackedFeaturesRight") {
-            auto data = outputFeaturesRightQueue->get<dai::TrackedFeatures>();
-            r_features = data->trackedFeatures;
-            r_seq = data->getSequenceNum();
-            //std::cout << "r ft " << r_seq << " latency:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - data->getTimestamp()).count() << " ms\n";
-            r_cur_features.clear();
-            for (const auto &feature : r_features) {
-                r_cur_features[feature.id] = feature.position;
+    int ipc = -1;
+    try {
+        Config c(argc > 1 ? argv[1] : "config/tracker.conf");
+        const std::string model = c.text("expected_device", "OAK-D-PRO");
+        const Quat imu_rotation =
+            c.array<4>("raw_imu_to_vins", {{0, 0.7071067811865476, 0, -0.7071067811865476}});
+        double qn = 0;
+        for (double x : imu_rotation)
+            qn += x * x;
+        if (std::abs(qn - 1) > 1e-6)
+            throw std::runtime_error("IMU rotation must be unit");
+        const double exposure_fraction = c.number("exposure_time_offset_fraction", -0.5, -1, 1);
+        const double max_age = c.number("max_frame_age_s", 0.15, 0.03, 0.25);
+        const double sync_skew = c.number("max_stereo_skew_s", 0.002, 0.0001, 0.01);
+        const int port = int(c.number("preview_port", 8080, 1024, 65535));
+        const auto calibration_report =
+            c.text("calibration_report_json", "/tmp/oak-calibration.json");
+        const int accel_rate = int(c.number("accel_rate_hz", 200, 100, 500)),
+                  gyro_rate = int(c.number("gyro_rate_hz", 200, 100, 500));
+        const auto imu_address = unix_addr(c.text("imu_socket", "/tmp/chobits_imu")),
+                   feature_address = unix_addr(c.text("feature_socket", "/tmp/chobits_features")),
+                   status_address = unix_addr(c.text("status_socket", "/tmp/chobits_tracking"));
+        c.finish();
+        signal(SIGINT, stop);
+        signal(SIGTERM, stop);
+        ipc = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (ipc < 0)
+            throw std::runtime_error("sensor IPC socket");
+        dai::Pipeline pipeline;
+        auto left = pipeline.create<dai::node::MonoCamera>(),
+             right = pipeline.create<dai::node::MonoCamera>();
+        auto lf = pipeline.create<dai::node::FeatureTracker>(),
+             rf = pipeline.create<dai::node::FeatureTracker>();
+        auto depth = pipeline.create<dai::node::StereoDepth>();
+        auto imu = pipeline.create<dai::node::IMU>();
+        auto xl = pipeline.create<dai::node::XLinkOut>(),
+             xr = pipeline.create<dai::node::XLinkOut>(),
+             xd = pipeline.create<dai::node::XLinkOut>(),
+             xi = pipeline.create<dai::node::XLinkOut>(),
+             xp = pipeline.create<dai::node::XLinkOut>();
+        xl->setStreamName("left");
+        xr->setStreamName("right");
+        xd->setStreamName("disparity");
+        xi->setStreamName("imu");
+        xp->setStreamName("preview");
+        left->setResolution(dai::MonoCameraProperties::SensorResolution::THE_400_P);
+        right->setResolution(dai::MonoCameraProperties::SensorResolution::THE_400_P);
+        left->setCamera("left");
+        right->setCamera("right");
+        left->setFps(20);
+        right->setFps(20);
+        // Independently detected left/right corners overlap only partly. Target
+        // the VNAV feature capacity on both cameras to improve stereo support.
+        lf->initialConfig.setNumTargetFeatures(max_features);
+        rf->initialConfig.setNumTargetFeatures(max_features);
+        lf->setHardwareResources(2, 2);
+        rf->setHardwareResources(2, 2);
+        depth->setDefaultProfilePreset(dai::node::StereoDepth::PresetMode::HIGH_ACCURACY);
+        depth->initialConfig.setMedianFilter(dai::MedianFilter::KERNEL_5x5);
+        depth->setLeftRightCheck(true);
+        depth->setExtendedDisparity(false);
+        depth->setSubpixel(false);
+        depth->setDepthAlign(
+            dai::RawStereoDepthConfig::AlgorithmControl::DepthAlign::RECTIFIED_LEFT);
+        depth->setAlphaScaling(0);
+        imu->enableIMUSensor(dai::IMUSensor::ACCELEROMETER, accel_rate);
+        imu->enableIMUSensor(dai::IMUSensor::GYROSCOPE_CALIBRATED, gyro_rate);
+        imu->setBatchReportThreshold(1);
+        imu->setMaxBatchReports(10);
+        left->out.link(depth->left);
+        right->out.link(depth->right);
+        depth->rectifiedLeft.link(lf->inputImage);
+        depth->rectifiedRight.link(rf->inputImage);
+        lf->outputFeatures.link(xl->input);
+        rf->outputFeatures.link(xr->input);
+        depth->disparity.link(xd->input);
+        imu->out.link(xi->input);
+        depth->rectifiedLeft.link(xp->input);
+        // Preview backpressure may never block camera/navigation work on device.
+        xp->input.setBlocking(false);
+        xp->input.setQueueSize(1);
+        dai::Device device(pipeline);
+        if (device.getDeviceName() != model)
+            throw std::runtime_error("unexpected OAK model: " + device.getDeviceName() +
+                                     " expected " + model);
+        std::cout << "device=" << device.getDeviceName() << " product=" << device.getProductName()
+                  << " USB=" << device.getUsbSpeed() << '\n';
+        auto calibration = device.readCalibration2();
+        if (!calibration.eepromToJsonFile(calibration_report))
+            throw std::runtime_error("cannot save camera calibration report");
+        double f, cx, cy, baseline;
+        TrackerGeometry geometry;
+        intrinsics(calibration, f, cx, cy, baseline, geometry);
+        write_runtime_calibration(device, calibration, geometry, imu_rotation, calibration_report);
+        auto ql = device.getOutputQueue("left", 8, false),
+             qr = device.getOutputQueue("right", 8, false),
+             qd = device.getOutputQueue("disparity", 8, false),
+             qi = device.getOutputQueue("imu", 32, false),
+             qp = device.getOutputQueue("preview", 1, false);
+        PreviewServer preview(port);
+        StereoSync<dai::TrackedFeatures, dai::TrackedFeatures, dai::ImgFrame> sync;
+        sync.max_age_ns = uint64_t(max_age * 1e9);
+        sync.max_skew_ns = uint64_t(sync_skew * 1e9);
+        ImuInterpolator interpolator;
+        const uint64_t session = new_session();
+        uint64_t seq_imu = 0, seq_features = 0, seq_status = 0;
+        uint64_t previous_sensor = 0, last_imu = 0, last_frame = 0, last_left = 0, last_right = 0,
+                 last_disp = 0, last_status = 0, started = monotonic_ns(), send_errors = 0,
+                 invalid = 0;
+        int64_t last_sequence = -1;
+        Stats stats;
+        std::map<uint32_t, std::array<double, 2>> previous_left, previous_right;
+        const auto publish_imu = [&]() {
+            ImuInterpolator::Result ir;
+            while (interpolator.take(monotonic_ns(), ir)) {
+                ir.h.kind = Kind::Imu;
+                ir.h.session = session;
+                ir.h.sequence = ++seq_imu;
+                ir.h.sent_ns = monotonic_ns();
+                ir.h.flags = ImuOK | ClockOK;
+                if (!send_packet(ipc, imu_address, encode(ir.h, ir.imu)))
+                    ++send_errors;
+                last_imu = ir.h.capture_ns;
             }
-        } else if (q_name == "disparity") {
-            auto disp_data = disp_queue->get<dai::ImgFrame>();
-            disp_seq = disp_data->getSequenceNum();
-            disp_frame = disp_data->getData();
-            //std::cout << "stereo " << disp_seq << " latency:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - disp_data->getTimestamp()).count() << " ms\n";
-        } else if (q_name == "imu") {
-            auto imuData = imuQueue->get<dai::IMUData>();
-            auto imuPackets = imuData->packets;
-            for(const auto& imuPacket : imuPackets) {
-                auto& acc = imuPacket.acceleroMeter;
-                auto& gyro = imuPacket.gyroscope;
-                //std::cout << "imu latency, acc:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - acc.getTimestamp()).count() << " ms, gyro:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - gyro.getTimestamp()).count() << " ms\n";
-                big_buf[0] = std::chrono::duration<double>(gyro.getTimestampDevice().time_since_epoch()).count();
-                // translate to ros frame, easier to understand in rviz
-                if (dev_type == OAK_D) {
-                    big_buf[1] = acc.z;
-                    big_buf[2] = acc.y;
-                    big_buf[3] = -acc.x;
-                    big_buf[4] = gyro.z;
-                    big_buf[5] = gyro.y;
-                    big_buf[6] = -gyro.x;
-                } else {
-                    big_buf[1] = -acc.z;
-                    big_buf[2] = -acc.y;
-                    big_buf[3] = -acc.x;
-                    big_buf[4] = -gyro.z;
-                    big_buf[5] = -gyro.y;
-                    big_buf[6] = -gyro.x;
+        };
+        while (running) {
+            uint64_t now = monotonic_ns();
+            if (device.isClosed())
+                throw std::runtime_error("OAK disconnected");
+            for (int i = 0; i < 32; ++i) {
+                auto data = qi->tryGet<dai::IMUData>();
+                if (!data)
+                    break;
+                for (const auto &sample : data->packets) {
+                    const auto &a = sample.acceleroMeter;
+                    const auto &g = sample.gyroscope;
+                    interpolator.angular_velocity({stamp(g.getTimestampDevice()),
+                                                   stamp(g.getTimestamp()),
+                                                   rotate(imu_rotation, {{g.x, g.y, g.z}})});
+                    interpolator.acceleration({stamp(a.getTimestampDevice()),
+                                               stamp(a.getTimestamp()),
+                                               rotate(imu_rotation, {{a.x, a.y, a.z}})});
+                    publish_imu();
                 }
-                sendto(ipc_sock, big_buf, 7*sizeof(double), 0, (struct sockaddr*)&imu_addr, sizeof(struct sockaddr_un));
             }
-            if (!imu_ok) {
-                imu_ok = true;
-                std::cout<< "imu ok\n";
+            publish_imu();
+            for (int i = 0; i < 8; ++i) {
+                auto data = ql->tryGet<dai::TrackedFeatures>();
+                if (!data)
+                    break;
+                last_left = stamp(data->getTimestamp());
+                sync.left(data->getSequenceNum(), stamp(data->getTimestampDevice()), data, now);
             }
-        }
-
-        if (l_seq == r_seq && r_seq == disp_seq) {
-            //auto t1 = std::chrono::steady_clock::now();
-            l_seq = -1;
-            r_seq = -2;
-            disp_seq = -3;
-            std::map<int , MyPoint2d> features;
-            int c = 0;
-            big_buf[1] = std::chrono::duration<double>(features_tp.time_since_epoch()).count();
-            double* buf_ptr = big_buf + 2;
-            for (const auto &l_feature : l_features) {
-                float x = l_feature.position.x;
-                float y = l_feature.position.y;
-                double cur_un_x = l_inv_k11 * x + l_inv_k13;
-                double cur_un_y = l_inv_k22 * y + l_inv_k23;
-                features[l_feature.id] = MyPoint2d(cur_un_x, cur_un_y);
-                auto lr_id = lr_id_mapping.find(l_feature.id);
-                if (lr_id != lr_id_mapping.end()) {
-                    auto r_feature = r_cur_features.find(lr_id->second);
-                    if (r_feature != r_cur_features.end()) {
-                        double dt = std::chrono::duration<double>(features_tp - prv_features_tp).count();
-                        double vx = 0, vy = 0;
-                        auto prv_pos = l_prv_features.find(l_feature.id);
-                        if (prv_pos != l_prv_features.end()) {
-                            vx = (cur_un_x - prv_pos->second.x) / dt;
-                            vy = (cur_un_y - prv_pos->second.y) / dt;
-                        }
-                        buf_ptr[0] = l_feature.id;
-                        buf_ptr[1] = cur_un_x;
-                        buf_ptr[2] = cur_un_y;
-                        buf_ptr[3] = x;
-                        buf_ptr[4] = y;
-                        buf_ptr[5] = vx;
-                        buf_ptr[6] = vy;
-
-                        x = r_feature->second.x;
-                        y = r_feature->second.y;
-                        vx = 0;
-                        vy = 0;
-                        cur_un_x = r_inv_k11 * x + r_inv_k13;
-                        cur_un_y = r_inv_k22 * y + r_inv_k23;
-                        prv_pos = r_prv_features.find(r_feature->first);
-                        if (prv_pos != r_prv_features.end()) {
-                            vx = (cur_un_x - prv_pos->second.x) / dt;
-                            vy = (cur_un_y - prv_pos->second.y) / dt;
-                        }
-                        buf_ptr[7] = cur_un_x;
-                        buf_ptr[8] = cur_un_y;
-                        buf_ptr[9] = x;
-                        buf_ptr[10] = y;
-                        buf_ptr[11] = vx;
-                        buf_ptr[12] = vy;
-
-                        if (c < 118) {
-                            ++c;
-                            buf_ptr += 13;
-                        }
-
+            for (int i = 0; i < 8; ++i) {
+                auto data = qr->tryGet<dai::TrackedFeatures>();
+                if (!data)
+                    break;
+                last_right = stamp(data->getTimestamp());
+                sync.right(data->getSequenceNum(), stamp(data->getTimestampDevice()), data, now);
+            }
+            for (int i = 0; i < 8; ++i) {
+                auto data = qd->tryGet<dai::ImgFrame>();
+                if (!data)
+                    break;
+                last_disp = stamp(data->getTimestamp());
+                sync.disparity(data->getSequenceNum(), stamp(data->getTimestampDevice()), data,
+                               now);
+            }
+            if (auto data = qp->tryGet<dai::ImgFrame>())
+                preview.submit(data->getData(), data->getWidth(), data->getHeight());
+            decltype(sync)::Group group;
+            while (true) {
+                now = monotonic_ns();
+                const auto capture_ready = [&](const decltype(sync)::Group &candidate) {
+                    const double exposure = std::chrono::duration<double>(
+                        candidate.disparity->getExposureTime()).count();
+                    if (!std::isfinite(exposure) || exposure < 0 || exposure > 0.1)
+                        return true; // consumed and rejected by the validation below
+                    const int64_t host = int64_t(stamp(candidate.left->getTimestamp())) +
+                        int64_t(exposure_fraction * exposure * 1e9);
+                    return host <= 0 || !timestamp_pending(now, uint64_t(host));
+                };
+                if (!sync.take(now, group, capture_ready))
+                    break;
+                const auto &disparity = group.disparity->getData();
+                const auto &l = group.left->trackedFeatures;
+                if (group.disparity->getWidth() != 640 || group.disparity->getHeight() != 400 ||
+                    disparity.size() != 640 * 400) {
+                    ++invalid;
+                    continue;
+                }
+                const double exposure =
+                    std::chrono::duration<double>(group.disparity->getExposureTime()).count();
+                if (!std::isfinite(exposure) || exposure < 0 || exposure > 0.1) {
+                    ++invalid;
+                    continue;
+                }
+                const int64_t correction = int64_t(exposure_fraction * exposure * 1e9);
+                const int64_t sensor = int64_t(group.lt) + correction,
+                              host = int64_t(stamp(group.left->getTimestamp())) + correction;
+                if (sensor <= 0 || host <= 0 || uint64_t(host) > now + 2000000 ||
+                    now - std::min(now, uint64_t(host)) > uint64_t(max_age * 1e9) ||
+                    uint64_t(sensor) <= previous_sensor) {
+                    ++invalid;
+                    continue;
+                }
+                double dt = previous_sensor ? double(uint64_t(sensor) - previous_sensor) * 1e-9 : 0;
+                const bool velocities = valid_interval(dt);
+                if (!velocities) {
+                    previous_left.clear();
+                    previous_right.clear();
+                }
+                Features features;
+                std::map<uint32_t, std::array<double, 2>> current_left, current_right;
+                // Right correspondences come from LR-checked dense stereo.
+                // A second independently detected corner is not required.
+                uint32_t survived = 0;
+                for (const auto &a : l) {
+                    const double x = a.position.x, y = a.position.y;
+                    if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0 || x >= 640 ||
+                        y >= 400)
                         continue;
+                    const int col = std::min(639, int(std::round(x))),
+                              row = std::min(399, int(std::round(y)));
+                    const double disp = disparity[row * 640 + col];
+                    const std::array<double, 2> normalized{{(x - cx) / f, (y - cy) / f}};
+                    current_left[a.id] = normalized;
+                    if (previous_left.count(a.id))
+                        ++survived;
+                    if (disp <= 0)
+                        continue;
+                    ++features.stats.disparity;
+                    double right_x = 0;
+                    if (!dense_stereo_right(x, y, disp, 640, 400, right_x) ||
+                        features.points.size() >= max_features)
+                        continue;
+                    Feature fp;
+                    fp.id = a.id;
+                    fp.depth = f * baseline / disp;
+                    fp.left = {{normalized[0], normalized[1], x, y, 0, 0}};
+                    fp.right = {{(right_x - cx) / f, (y - cy) / f, right_x, y, 0, 0}};
+                    if (velocities && previous_left.count(a.id)) {
+                        fp.left[4] = (normalized[0] - previous_left[a.id][0]) / dt;
+                        fp.left[5] = (normalized[1] - previous_left[a.id][1]) / dt;
                     }
-                }
-                float row = roundf(y);
-                float col = roundf(x);
-                if (row > CAM_H - 1) row = CAM_H - 1;
-                if (col > CAM_W - 1) col = CAM_W - 1;
-                int disp = disp_frame[row * CAM_W + col];
-                if (disp > 0) {
-                    for (const auto &r_feature : r_features) {
-                        float dy = y - r_feature.position.y;
-                        float dx = x - disp - r_feature.position.x;
-                        if (dy * dy + dx * dx <= PAIR_DIST_SQ) { //pair found
-                            lr_id_mapping[l_feature.id] = r_feature.id;
-                            double dt = std::chrono::duration<double>(features_tp - prv_features_tp).count();
-                            double vx = 0, vy = 0;
-                            auto prv_pos = l_prv_features.find(l_feature.id);
-                            if (prv_pos != l_prv_features.end()) {
-                                vx = (cur_un_x - prv_pos->second.x) / dt;
-                                vy = (cur_un_y - prv_pos->second.y) / dt;
-                            }
-                            buf_ptr[0] = l_feature.id;
-                            buf_ptr[1] = cur_un_x;
-                            buf_ptr[2] = cur_un_y;
-                            buf_ptr[3] = x;
-                            buf_ptr[4] = y;
-                            buf_ptr[5] = vx;
-                            buf_ptr[6] = vy;
-
-                            x = r_feature.position.x;
-                            y = r_feature.position.y;
-                            vx = 0;
-                            vy = 0;
-                            cur_un_x = r_inv_k11 * x + r_inv_k13;
-                            cur_un_y = r_inv_k22 * y + r_inv_k23;
-                            prv_pos = r_prv_features.find(r_feature.id);
-                            if (prv_pos != r_prv_features.end()) {
-                                vx = (cur_un_x - prv_pos->second.x) / dt;
-                                vy = (cur_un_y - prv_pos->second.y) / dt;
-                            }
-                            buf_ptr[7] = cur_un_x;
-                            buf_ptr[8] = cur_un_y;
-                            buf_ptr[9] = x;
-                            buf_ptr[10] = y;
-                            buf_ptr[11] = vx;
-                            buf_ptr[12] = vy;
-
-                            if (c < 118) {
-                                ++c;
-                                buf_ptr += 13;
-                            }
-
-                            break;
-                        }
+                    if (velocities && previous_right.count(a.id)) {
+                        fp.right[4] = (fp.right[0] - previous_right[a.id][0]) / dt;
+                        fp.right[5] = (fp.right[1] - previous_right[a.id][1]) / dt;
                     }
+                    current_right[a.id] = {{fp.right[0], fp.right[1]}};
+                    features.points.push_back(fp);
                 }
+                if (last_sequence >= 0 && group.seq > last_sequence + 1)
+                    stats.dropped += uint32_t(group.seq - last_sequence - 1);
+                last_sequence = group.seq;
+                features.stats.tracked = uint32_t(l.size());
+                features.stats.stereo = uint32_t(features.points.size());
+                features.stats.survival = l.empty() ? 0 : double(survived) / l.size();
+                features.stats.latency_s = (now - std::min(now, uint64_t(host))) * 1e-9;
+                features.stats.image_hz = valid_interval(dt) ? 1 / dt : 0;
+                features.stats.imu_hz = interpolator.hz;
+                features.stats.imu_gap_s = interpolator.gap_s;
+                features.stats.dropped = stats.dropped;
+                stats = features.stats;
+                Header h;
+                h.kind = Kind::Features;
+                h.session = session;
+                h.sequence = ++seq_features;
+                h.sensor_ns = uint64_t(sensor);
+                h.capture_ns = uint64_t(host);
+                h.sent_ns = monotonic_ns();
+                h.flags = CameraOK | ClockOK;
+                if (timestamp_recent(now, last_imu, 50000000))
+                    h.flags |= ImuOK;
+                // Empty/degraded feature packets explicitly report loss; no frame reuse.
+                if (!send_packet(ipc, feature_address, encode(h, features)))
+                    ++send_errors;
+                previous_left = std::move(current_left);
+                previous_right = std::move(current_right);
+                previous_sensor = h.sensor_ns;
+                last_frame = h.capture_ns;
             }
-            ccc++;
-            if (ccc > 60) {
-                ccc = 0;
-                std::cout << c << " features\n";
+            now = monotonic_ns();
+            if (now - last_status > 100000000) {
+                last_status = now;
+                Header h;
+                h.kind = Kind::TrackerStatus;
+                h.session = session;
+                h.sequence = ++seq_status;
+                h.sent_ns = h.capture_ns = now;
+                if (timestamp_recent_or_pending(now, last_left, 150000000) &&
+                    timestamp_recent_or_pending(now, last_right, 150000000) &&
+                    timestamp_recent_or_pending(now, last_disp, 150000000))
+                    h.flags |= CameraOK;
+                if (timestamp_recent(now, last_imu, 50000000))
+                    h.flags |= ImuOK;
+                if (!send_packet(ipc, status_address, encode(h, stats)))
+                    ++send_errors;
+                std::cout << "TRACK flags=" << h.flags << " features=" << stats.tracked
+                          << " stereo=" << stats.stereo << " disparity=" << stats.disparity
+                          << " survival=" << stats.survival << " image_hz=" << stats.image_hz
+                          << " imu_hz=" << stats.imu_hz << " latency_s=" << stats.latency_s
+                          << " dropped=" << stats.dropped << " unmatched=" << sync.dropped
+                          << " imu_rejected=" << interpolator.rejected << " invalid=" << invalid
+                          << " ipc_errors=" << send_errors << " stereo_source=lr_checked_disparity" << '\n';
             }
-            if (imu_ok && c > 0) {
-                big_buf[0] = c;
-                sendto(ipc_sock, big_buf, 13*sizeof(double)*c+2*sizeof(double), 0, (struct sockaddr*)&features_addr, sizeof(struct sockaddr_un));
-            }
-            l_prv_features = features;
-            prv_features_tp = features_tp;
-            r_prv_features.clear();
-            for (const auto &r_feature : r_features) {
-                r_prv_features[r_feature.id] = MyPoint2d(r_inv_k11 * r_feature.position.x + r_inv_k13, r_inv_k22 * r_feature.position.y + r_inv_k23);
-            }
-            //auto t2 = std::chrono::steady_clock::now();
-            //std::cout << pp_msg.points.size() << " points, " << std::chrono::duration<float, std::milli>(t2-t1).count() << " ms\n";
+            if (elapsed_since(now, started, 3000000000ULL) &&
+                (!last_frame || elapsed_since(now, last_frame, 2000000000ULL)))
+                throw std::runtime_error("camera synchronization unavailable for 2 seconds");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        close(ipc);
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << "tracker unavailable: " << e.what() << '\n';
+        if (ipc >= 0)
+            close(ipc);
+        return 1;
     }
-
-    close(ipc_sock);
-    printf("bye\n");
-
-    return 0;
 }
