@@ -2,11 +2,13 @@
 #include "navbridge/config.hpp"
 #include "navbridge/posix.hpp"
 #include "navbridge/sensors.hpp"
+#include "navbridge/session_log.hpp"
 #include "preview.hpp"
 #include "stereo_pair.hpp"
 #include "calibration_report.hpp"
 #include <csignal>
 #include <iostream>
+#include <sstream>
 #include <map>
 #include <opencv2/calib3d.hpp>
 #include <set>
@@ -47,12 +49,14 @@ static void intrinsics(dai::CalibrationHandler &c, double &f, double &cx, double
         throw std::runtime_error("invalid stereo calibration");
     std::cout << "rectified f=" << f << " cx=" << cx << " cy=" << cy << " baseline_m=" << baseline
               << '\n';
+    logf(LogLevel::Info, "calibration", "rectified f=%.4f cx=%.3f cy=%.3f baseline_m=%.5f", f, cx, cy, baseline);
     std::cout << "rectification R1=" << r1 << " R2=" << r2 << '\n';
 }
 int main(int argc, char **argv) {
     int ipc = -1;
     try {
-        Config c(argc > 1 ? argv[1] : "config/tracker.conf");
+        const std::string config_path = argc > 1 ? argv[1] : "config/tracker.conf";
+        Config c(config_path);
         const std::string model = c.text("expected_device", "OAK-D-PRO");
         const Quat imu_rotation =
             c.array<4>("raw_imu_to_vins", {{0, 0.7071067811865476, 0, -0.7071067811865476}});
@@ -72,7 +76,17 @@ int main(int argc, char **argv) {
         const auto imu_address = unix_addr(c.text("imu_socket", "/tmp/chobits_imu")),
                    feature_address = unix_addr(c.text("feature_socket", "/tmp/chobits_features")),
                    status_address = unix_addr(c.text("status_socket", "/tmp/chobits_tracking"));
+        const auto log_options = read_log_options(c);
         c.finish();
+        // One timestamped file per process start (see session_log.hpp). Never fatal.
+        if (start_session_log("feature_tracker", log_options))
+            std::cout << "session_log=" << session_log().path() << '\n';
+        else
+            std::cerr << "session log disabled: " << (log_options.enabled ? session_log().last_error() : "log_enabled=false") << '\n';
+        logf(LogLevel::Info, "config",
+             "config=%s expected_device=%s max_frame_age_s=%.3f max_stereo_skew_s=%.4f accel_rate_hz=%d "
+             "gyro_rate_hz=%d preview_port=%d",
+             config_path.c_str(), model.c_str(), max_age, sync_skew, accel_rate, gyro_rate, port);
         signal(SIGINT, stop);
         signal(SIGTERM, stop);
         ipc = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -135,8 +149,11 @@ int main(int argc, char **argv) {
         if (device.getDeviceName() != model)
             throw std::runtime_error("unexpected OAK model: " + device.getDeviceName() +
                                      " expected " + model);
-        std::cout << "device=" << device.getDeviceName() << " product=" << device.getProductName()
-                  << " USB=" << device.getUsbSpeed() << '\n';
+        std::ostringstream device_line;
+        device_line << "device=" << device.getDeviceName() << " product=" << device.getProductName()
+                    << " USB=" << device.getUsbSpeed();
+        std::cout << device_line.str() << '\n';
+        log_line(LogLevel::Info, "device", device_line.str());
         auto calibration = device.readCalibration2();
         if (!calibration.eepromToJsonFile(calibration_report))
             throw std::runtime_error("cannot save camera calibration report");
@@ -161,6 +178,8 @@ int main(int argc, char **argv) {
                  invalid = 0;
         int64_t last_sequence = -1;
         Stats stats;
+        ChangeLog sensor_log(0.25); // camera/IMU health transitions, throttled
+        uint64_t track_ticks = 0;
         std::map<uint32_t, std::array<double, 2>> previous_left, previous_right;
         const auto publish_imu = [&]() {
             ImuInterpolator::Result ir;
@@ -348,13 +367,26 @@ int main(int argc, char **argv) {
                     h.flags |= ImuOK;
                 if (!send_packet(ipc, status_address, encode(h, stats)))
                     ++send_errors;
-                std::cout << "TRACK flags=" << h.flags << " features=" << stats.tracked
-                          << " stereo=" << stats.stereo << " disparity=" << stats.disparity
-                          << " survival=" << stats.survival << " image_hz=" << stats.image_hz
-                          << " imu_hz=" << stats.imu_hz << " latency_s=" << stats.latency_s
-                          << " dropped=" << stats.dropped << " unmatched=" << sync.dropped
-                          << " imu_rejected=" << interpolator.rejected << " invalid=" << invalid
-                          << " ipc_errors=" << send_errors << " stereo_source=lr_checked_disparity" << '\n';
+                std::ostringstream track_line;
+                track_line << "TRACK flags=" << h.flags << " features=" << stats.tracked
+                           << " stereo=" << stats.stereo << " disparity=" << stats.disparity
+                           << " survival=" << stats.survival << " image_hz=" << stats.image_hz
+                           << " imu_hz=" << stats.imu_hz << " latency_s=" << stats.latency_s
+                           << " dropped=" << stats.dropped << " unmatched=" << sync.dropped
+                           << " imu_rejected=" << interpolator.rejected << " invalid=" << invalid
+                           << " ipc_errors=" << send_errors
+                           << " stereo_source=lr_checked_disparity";
+                std::cout << track_line.str() << '\n';
+                // Session log: camera/IMU health on every change, full stats once a second
+                // (this block runs at 10 Hz; the journald line above is unchanged).
+                const bool camera_ok = (h.flags & CameraOK) != 0, imu_ok = (h.flags & ImuOK) != 0;
+                char sensor_state[64];
+                std::snprintf(sensor_state, sizeof(sensor_state), "camera_ok=%d imu_ok=%d", int(camera_ok), int(imu_ok));
+                if (sensor_log.changed(sensor_state, now))
+                    logf(camera_ok && imu_ok ? LogLevel::Info : LogLevel::Warn, "sensors", "%s image_hz=%.1f imu_hz=%.1f",
+                         sensor_state, stats.image_hz, stats.imu_hz);
+                if (++track_ticks % 10 == 1)
+                    log_line(LogLevel::Info, "track", track_line.str());
             }
             if (elapsed_since(now, started, 3000000000ULL) &&
                 (!last_frame || elapsed_since(now, last_frame, 2000000000ULL)))
@@ -362,9 +394,12 @@ int main(int argc, char **argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         close(ipc);
+        session_log().stop("normal shutdown (signal or loop exit)");
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "tracker unavailable: " << e.what() << '\n';
+        logf(LogLevel::Error, "fatal", "tracker unavailable: %s", e.what());
+        session_log().stop(std::string("exception: ") + e.what()); // joins writer: the line is on disk
         if (ipc >= 0)
             close(ipc);
         return 1;
