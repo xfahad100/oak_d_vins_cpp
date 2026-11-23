@@ -4,6 +4,7 @@
 #include "navbridge/sensors.hpp"
 #include "navbridge/session_log.hpp"
 #include "preview.hpp"
+#include "frame_features.hpp"
 #include "stereo_pair.hpp"
 #include "calibration_report.hpp"
 #include <csignal>
@@ -76,6 +77,11 @@ int main(int argc, char **argv) {
         const auto imu_address = unix_addr(c.text("imu_socket", "/tmp/chobits_imu")),
                    feature_address = unix_addr(c.text("feature_socket", "/tmp/chobits_features")),
                    status_address = unix_addr(c.text("status_socket", "/tmp/chobits_tracking"));
+        // Far scenes (see config/tracker.conf). Both are optional and both can be switched off
+        // to get the previous behaviour: whole-pixel disparity, only corners with depth sent.
+        const bool want_subpixel = c.boolean("stereo_subpixel", true);
+        const double min_disparity = c.number("min_stereo_disparity_px", 0.5, 0.125, 8);
+        const size_t left_only_max = size_t(c.number("left_only_max", 40, 0, double(max_features)));
         const auto log_options = read_log_options(c);
         c.finish();
         // One timestamped file per process start (see session_log.hpp). Never fatal.
@@ -125,7 +131,37 @@ int main(int argc, char **argv) {
         depth->initialConfig.setMedianFilter(dai::MedianFilter::KERNEL_5x5);
         depth->setLeftRightCheck(true);
         depth->setExtendedDisparity(false);
+        // Whole-pixel disparity cannot measure beyond f*b/1px = 32 m with this camera. Sub-pixel
+        // mode (3 fractional bits, 1/8 px) can, and keeps the 5x5 median filter. Its frame is
+        // 16-bit; the scale is read from the library and must be the documented one, otherwise
+        // we stay in whole-pixel mode rather than risk depths that are wrong by a factor.
+        DisparityFormat disparity_format;
         depth->setSubpixel(false);
+        const double whole_max = depth->initialConfig.getMaxDisparity();
+        double fine_max = 0;
+        if (want_subpixel) {
+            depth->setSubpixel(true);
+            fine_max = depth->initialConfig.getMaxDisparity();
+            if (!subpixel_scale_usable(whole_max, fine_max, 3, disparity_format)) {
+                depth->setSubpixel(false);
+                std::cerr << "sub-pixel disparity not used: unexpected scale (max disparity "
+                          << whole_max << " whole-pixel, " << fine_max << " sub-pixel)\n";
+                logf(LogLevel::Warn, "stereo",
+                     "sub-pixel disparity not used: unexpected scale (max disparity %.1f whole-pixel, %.1f "
+                     "sub-pixel, expected factor 8); staying in whole-pixel mode",
+                     whole_max, fine_max);
+            }
+        }
+        {
+            std::ostringstream stereo_line;
+            stereo_line << "stereo subpixel=" << int(disparity_format.subpixel)
+                        << " disparity_scale=" << disparity_format.scale
+                        << " disparity_max_raw=" << disparity_format.max_raw
+                        << " min_stereo_disparity_px=" << min_disparity
+                        << " left_only_max=" << left_only_max;
+            std::cout << stereo_line.str() << '\n';
+            log_line(LogLevel::Info, "stereo", stereo_line.str());
+        }
         depth->setDepthAlign(
             dai::RawStereoDepthConfig::AlgorithmControl::DepthAlign::RECTIFIED_LEFT);
         depth->setAlphaScaling(0);
@@ -161,6 +197,14 @@ int main(int argc, char **argv) {
         TrackerGeometry geometry;
         intrinsics(calibration, f, cx, cy, baseline, geometry);
         write_runtime_calibration(device, calibration, geometry, imu_rotation, calibration_report);
+        FrameGeometry frame_geometry;
+        frame_geometry.f = f;
+        frame_geometry.cx = cx;
+        frame_geometry.cy = cy;
+        frame_geometry.baseline = baseline;
+        FrameOptions frame_options;
+        frame_options.min_disparity_px = min_disparity;
+        frame_options.left_only_max = left_only_max;
         auto ql = device.getOutputQueue("left", 8, false),
              qr = device.getOutputQueue("right", 8, false),
              qd = device.getOutputQueue("disparity", 8, false),
@@ -175,7 +219,10 @@ int main(int argc, char **argv) {
         uint64_t seq_imu = 0, seq_features = 0, seq_status = 0;
         uint64_t previous_sensor = 0, last_imu = 0, last_frame = 0, last_left = 0, last_right = 0,
                  last_disp = 0, last_status = 0, started = monotonic_ns(), send_errors = 0,
-                 invalid = 0;
+                 invalid = 0, disparity_range = 0;
+        uint32_t sent_left_only = 0;
+        const DisparityFormat whole_pixel_format; // 8-bit, 1 unit = 1 px
+        bool subpixel_fallback_logged = false;
         int64_t last_sequence = -1;
         Stats stats;
         ChangeLog sensor_log(0.25); // camera/IMU health transitions, throttled
@@ -255,8 +302,26 @@ int main(int argc, char **argv) {
                     break;
                 const auto &disparity = group.disparity->getData();
                 const auto &l = group.left->trackedFeatures;
-                if (group.disparity->getWidth() != 640 || group.disparity->getHeight() != 400 ||
-                    disparity.size() != 640 * 400) {
+                // The frame must have the size of the mode we asked for. One exception keeps the
+                // tracker running if the camera ignored the sub-pixel request: an 8-bit frame is
+                // then read as whole-pixel disparity, exactly as before, and reported once.
+                const DisparityFormat *frame_format = &disparity_format;
+                if (group.disparity->getWidth() != 640 || group.disparity->getHeight() != 400) {
+                    ++invalid;
+                    continue;
+                }
+                if (disparity_format.subpixel &&
+                    disparity_frame_ok(whole_pixel_format, disparity.size(), 640, 400)) {
+                    frame_format = &whole_pixel_format;
+                    if (!subpixel_fallback_logged) {
+                        subpixel_fallback_logged = true;
+                        std::cerr << "sub-pixel disparity requested but the camera sends 8-bit frames; "
+                                     "reading them as whole-pixel disparity\n";
+                        log_line(LogLevel::Warn, "stereo",
+                                 "sub-pixel disparity requested but the camera sends 8-bit frames; reading "
+                                 "them as whole-pixel disparity");
+                    }
+                } else if (!disparity_frame_ok(disparity_format, disparity.size(), 640, 400)) {
                     ++invalid;
                     continue;
                 }
@@ -281,51 +346,23 @@ int main(int argc, char **argv) {
                     previous_left.clear();
                     previous_right.clear();
                 }
-                Features features;
-                std::map<uint32_t, std::array<double, 2>> current_left, current_right;
-                // Right correspondences come from LR-checked dense stereo.
-                // A second independently detected corner is not required.
-                uint32_t survived = 0;
-                for (const auto &a : l) {
-                    const double x = a.position.x, y = a.position.y;
-                    if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0 || x >= 640 ||
-                        y >= 400)
-                        continue;
-                    const int col = std::min(639, int(std::round(x))),
-                              row = std::min(399, int(std::round(y)));
-                    const double disp = disparity[row * 640 + col];
-                    const std::array<double, 2> normalized{{(x - cx) / f, (y - cy) / f}};
-                    current_left[a.id] = normalized;
-                    if (previous_left.count(a.id))
-                        ++survived;
-                    if (disp <= 0)
-                        continue;
-                    ++features.stats.disparity;
-                    double right_x = 0;
-                    if (!dense_stereo_right(x, y, disp, 640, 400, right_x) ||
-                        features.points.size() >= max_features)
-                        continue;
-                    Feature fp;
-                    fp.id = a.id;
-                    fp.depth = f * baseline / disp;
-                    fp.left = {{normalized[0], normalized[1], x, y, 0, 0}};
-                    fp.right = {{(right_x - cx) / f, (y - cy) / f, right_x, y, 0, 0}};
-                    if (velocities && previous_left.count(a.id)) {
-                        fp.left[4] = (normalized[0] - previous_left[a.id][0]) / dt;
-                        fp.left[5] = (normalized[1] - previous_left[a.id][1]) / dt;
-                    }
-                    if (velocities && previous_right.count(a.id)) {
-                        fp.right[4] = (fp.right[0] - previous_right[a.id][0]) / dt;
-                        fp.right[5] = (fp.right[1] - previous_right[a.id][1]) / dt;
-                    }
-                    current_right[a.id] = {{fp.right[0], fp.right[1]}};
-                    features.points.push_back(fp);
-                }
+                // Corners -> feature packet (frame_features.hpp): stereo observations where the
+                // disparity image has a usable value, left-only corners otherwise.
+                std::vector<Corner> corners;
+                corners.reserve(l.size());
+                for (const auto &a : l)
+                    corners.push_back({a.id, a.position.x, a.position.y});
+                auto built = build_features(corners, disparity.data(), *frame_format, frame_geometry,
+                                            frame_options, previous_left, previous_right, velocities, dt);
+                Features features = std::move(built.features);
+                auto current_left = std::move(built.left), current_right = std::move(built.right);
+                const uint32_t survived = built.survived;
+                sent_left_only = built.left_only;
+                disparity_range += built.disparity_range;
                 if (last_sequence >= 0 && group.seq > last_sequence + 1)
                     stats.dropped += uint32_t(group.seq - last_sequence - 1);
                 last_sequence = group.seq;
                 features.stats.tracked = uint32_t(l.size());
-                features.stats.stereo = uint32_t(features.points.size());
                 features.stats.survival = l.empty() ? 0 : double(survived) / l.size();
                 features.stats.latency_s = (now - std::min(now, uint64_t(host))) * 1e-9;
                 features.stats.image_hz = valid_interval(dt) ? 1 / dt : 0;
@@ -375,7 +412,10 @@ int main(int argc, char **argv) {
                            << " dropped=" << stats.dropped << " unmatched=" << sync.dropped
                            << " imu_rejected=" << interpolator.rejected << " invalid=" << invalid
                            << " ipc_errors=" << send_errors
-                           << " stereo_source=lr_checked_disparity";
+                           << " stereo_source=lr_checked_disparity"
+                           << " left_only=" << sent_left_only
+                           << " subpixel=" << int(disparity_format.subpixel && !subpixel_fallback_logged)
+                           << " disparity_range=" << disparity_range;
                 std::cout << track_line.str() << '\n';
                 // Session log: camera/IMU health on every change, full stats once a second
                 // (this block runs at 10 Hz; the journald line above is unchanged).

@@ -1,0 +1,279 @@
+// The per-frame corner logic of the tracker, without a camera.
+#include "../frame_features.hpp"
+#include <cassert>
+#include <iostream>
+#include <random>
+using namespace navbridge;
+
+static const double F = 421.34, CX = 325.2, CY = 189.7, B = 0.07529;
+static FrameGeometry geometry() {
+    FrameGeometry g;
+    g.f = F;
+    g.cx = CX;
+    g.cy = CY;
+    g.baseline = B;
+    return g;
+}
+static Header header() {
+    Header h;
+    h.kind = Kind::Features;
+    h.session = 1;
+    h.sequence = 1;
+    h.sensor_ns = 100;
+    h.capture_ns = 1000;
+    h.sent_ns = 1001;
+    h.flags = CameraOK | ImuOK | ClockOK;
+    return h;
+}
+// The receiver's own check: the packet must decode with the shared wire.hpp.
+static bool receiver_accepts(Features f, uint32_t tracked, std::string &why) {
+    f.stats.tracked = tracked;
+    const auto bytes = encode(header(), f);
+    Packet p;
+    return decode(bytes.data(), bytes.size(), p, why);
+}
+// The loop of feature_tracker.cpp exactly as it was before this change
+// (whole-pixel disparity, corners without disparity dropped).
+struct Old {
+    Features features;
+    TrackMap left, right;
+    uint32_t survived = 0;
+};
+static Old old_loop(const std::vector<Corner> &l, const std::vector<uint8_t> &disparity, TrackMap previous_left,
+                    TrackMap previous_right, bool velocities, double dt) {
+    Old o;
+    const double f = F, cx = CX, cy = CY, baseline = B;
+    for (const auto &a : l) {
+        const double x = a.x, y = a.y;
+        if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0 || x >= 640 || y >= 400)
+            continue;
+        const int col = std::min(639, int(std::round(x))), row = std::min(399, int(std::round(y)));
+        const double disp = disparity[row * 640 + col];
+        const std::array<double, 2> normalized{{(x - cx) / f, (y - cy) / f}};
+        o.left[a.id] = normalized;
+        if (previous_left.count(a.id))
+            ++o.survived;
+        if (disp <= 0)
+            continue;
+        ++o.features.stats.disparity;
+        double right_x = 0;
+        if (!dense_stereo_right(x, y, disp, 640, 400, right_x) || o.features.points.size() >= max_features)
+            continue;
+        Feature fp;
+        fp.id = a.id;
+        fp.depth = f * baseline / disp;
+        fp.left = {{normalized[0], normalized[1], x, y, 0, 0}};
+        fp.right = {{(right_x - cx) / f, (y - cy) / f, right_x, y, 0, 0}};
+        if (velocities && previous_left.count(a.id)) {
+            fp.left[4] = (normalized[0] - previous_left[a.id][0]) / dt;
+            fp.left[5] = (normalized[1] - previous_left[a.id][1]) / dt;
+        }
+        if (velocities && previous_right.count(a.id)) {
+            fp.right[4] = (fp.right[0] - previous_right[a.id][0]) / dt;
+            fp.right[5] = (fp.right[1] - previous_right[a.id][1]) / dt;
+        }
+        o.right[a.id] = {{fp.right[0], fp.right[1]}};
+        o.features.points.push_back(fp);
+    }
+    o.features.stats.stereo = uint32_t(o.features.points.size());
+    return o;
+}
+static void put16(std::vector<uint8_t> &frame, int col, int row, uint32_t raw) {
+    frame[2 * (size_t(row) * 640 + col)] = uint8_t(raw & 255);
+    frame[2 * (size_t(row) * 640 + col) + 1] = uint8_t(raw >> 8);
+}
+
+int main() {
+    const auto g = geometry();
+    std::string why;
+
+    // === 1. Both options off: byte-for-byte what the tracker sent before =====================
+    {
+        std::mt19937 rng(20261123);
+        std::uniform_real_distribution<double> ux(-5, 645), uy(-5, 405);
+        std::uniform_int_distribution<int> ud(0, 12), uid(1, 150);
+        DisparityFormat whole;
+        FrameOptions off;
+        off.left_only_max = 0;
+        size_t frames = 0, points = 0;
+        TrackMap pl, pr;
+        for (int frame = 0; frame < 400; ++frame) {
+            std::vector<uint8_t> disp(640 * 400);
+            for (auto &d : disp)
+                d = uint8_t(ud(rng) < 6 ? 0 : ud(rng) * 7); // about half the image has no disparity
+            std::vector<Corner> corners;
+            std::set<uint32_t> used;
+            const int n = frame % 7 == 0 ? 140 : 70; // some frames exceed the 120 capacity
+            while (int(corners.size()) < n) {
+                const uint32_t id = uint32_t(uid(rng));
+                if (used.insert(id).second)
+                    corners.push_back({id, ux(rng), uy(rng)});
+            }
+            const bool velocities = frame % 11 != 0;
+            const auto was = old_loop(corners, disp, pl, pr, velocities, 0.05);
+            const auto now = build_features(corners, disp.data(), whole, g, off, pl, pr, velocities, 0.05);
+            assert(now.left_only == 0 && now.disparity_range == 0 && now.survived == was.survived);
+            assert(now.left == was.left && now.right == was.right);
+            Features a = was.features, b = now.features;
+            a.stats.tracked = b.stats.tracked = uint32_t(corners.size());
+            assert(encode(header(), a) == encode(header(), b));
+            assert(receiver_accepts(now.features, uint32_t(corners.size()), why));
+            pl = now.left;
+            pr = now.right;
+            ++frames;
+            points += now.features.points.size();
+        }
+        assert(frames == 400 && points > 5000);
+    }
+
+    // === 2. A scene like the 22 Nov flight: near ground gone, everything far =================
+    {
+        DisparityFormat whole, fine;
+        assert(subpixel_scale_usable(95, 760, 3, fine));
+        std::vector<uint8_t> d8(640 * 400, 0), d16(640 * 400 * 2, 0);
+        std::vector<Corner> corners;
+        // 20 corners at 40-60 m (0.53-0.79 px): whole-pixel mode reports 0 or 1, sub-pixel measures them
+        for (int i = 0; i < 20; ++i) {
+            const int col = 40 + 28 * i, row = 150 + (i % 5) * 20;
+            const double metres = 40 + i, px = F * B / metres;
+            corners.push_back({uint32_t(100 + i), double(col), double(row)});
+            put16(d16, col, row, uint32_t(std::lround(px * 8)));
+            d8[row * 640 + col] = 0; // whole-pixel matcher finds nothing below 1 px
+        }
+        // 25 corners beyond 100 m (sky line, far trees): below the 0.5 px threshold in any mode
+        for (int i = 0; i < 25; ++i) {
+            const int col = 30 + 23 * i, row = 60 + (i % 4) * 15;
+            corners.push_back({uint32_t(200 + i), double(col), double(row)});
+            put16(d16, col, row, i % 2 ? 2 : 0); // 0.25 px or nothing
+        }
+        // 3 corners on a near object at 2 m (15.9 px)
+        for (int i = 0; i < 3; ++i) {
+            const int col = 300 + 40 * i, row = 380;
+            corners.push_back({uint32_t(300 + i), double(col), double(row)});
+            put16(d16, col, row, uint32_t(std::lround(F * B / 2.0 * 8)));
+            d8[row * 640 + col] = 16;
+        }
+        const uint32_t tracked = uint32_t(corners.size()); // 48
+
+        FrameOptions off, on;
+        off.left_only_max = 0;
+        on.left_only_max = 60; // room for every corner of this scene
+        // before: 3 corners reach VINS; its limit is min_stereo = 10 -> not healthy, as in the flight
+        auto r = build_features(corners, d8.data(), whole, g, off, {}, {}, false, 0);
+        assert(r.features.points.size() == 3 && r.features.stats.stereo == 3 && r.left_only == 0);
+        // sub-pixel only: the 40-60 m corners become stereo observations
+        r = build_features(corners, d16.data(), fine, g, off, {}, {}, false, 0);
+        assert(r.features.stats.stereo == 23 && r.features.points.size() == 23 && r.left_only == 0);
+        for (const auto &p : r.features.points)
+            assert(p.depth > 1.9 && p.depth < 64 && // 1/8 px steps: 59 m reads as 0.5 px = 63.4 m
+                    p.right[2] < p.left[2] && p.right[3] == p.left[3]);
+        assert(receiver_accepts(r.features, tracked, why));
+        // left-only only (whole-pixel): all 48 corners reach VINS, 3 of them with depth
+        r = build_features(corners, d8.data(), whole, g, on, {}, {}, false, 0);
+        assert(r.features.points.size() == 48 && r.features.stats.stereo == 3 && r.left_only == 45);
+        assert(receiver_accepts(r.features, tracked, why));
+        // both: 23 with depth, 25 without
+        r = build_features(corners, d16.data(), fine, g, on, {}, {}, false, 0);
+        assert(r.features.points.size() == 48 && r.features.stats.stereo == 23 && r.left_only == 25);
+        assert(r.features.stats.disparity == 23 + 12); // 12 of the far corners had a 0.25 px value
+        assert(receiver_accepts(r.features, tracked, why));
+        // stereo corners come first, then left-only ones in ascending id order
+        for (size_t i = 0; i < r.features.points.size(); ++i) {
+            assert(has_right(r.features.points[i]) == (i < 23));
+            if (i > 23)
+                assert(r.features.points[i].id > r.features.points[i - 1].id);
+        }
+        for (size_t i = 23; i < 48; ++i) {
+            const auto &p = r.features.points[i];
+            assert(p.depth == 0 && p.id >= 200 && p.id < 225);
+            for (double x : p.right)
+                assert(x == 0);
+            assert(p.left[2] > 0 && p.left[3] > 0);
+        }
+        // a higher threshold moves corners from stereo to left-only, nothing is lost
+        FrameOptions strict = on;
+        strict.min_disparity_px = 1.0;
+        r = build_features(corners, d16.data(), fine, g, strict, {}, {}, false, 0);
+        assert(r.features.stats.stereo == 3 && r.features.points.size() == 48 && r.left_only == 45);
+        // the shipped defaults: 0.5 px threshold, at most 40 left-only corners
+        assert(FrameOptions().min_disparity_px == 0.5 && FrameOptions().left_only_max == 40);
+        r = build_features(corners, d8.data(), whole, g, FrameOptions(), {}, {}, false, 0);
+        assert(r.features.stats.stereo == 3 && r.left_only == 40 && r.features.points.size() == 43);
+        assert(receiver_accepts(r.features, tracked, why));
+    }
+
+    // === 3. A track that loses and regains its disparity is one unbroken track ================
+    {
+        DisparityFormat fine;
+        assert(subpixel_scale_usable(95, 760, 3, fine));
+        FrameOptions on;
+        TrackMap pl, pr;
+        const double dt = 0.05;
+        const uint32_t raws[] = {80, 80, 0, 0, 80, 80}; // 10 px, then two frames without a match
+        for (int frame = 0; frame < 6; ++frame) {
+            std::vector<uint8_t> d16(640 * 400 * 2, 0);
+            const double x = 300 + 2 * frame, y = 200;
+            put16(d16, int(x), int(y), raws[frame]);
+            const auto r = build_features({{7, x, y}}, d16.data(), fine, g, on, pl, pr, frame > 0, dt);
+            assert(r.features.points.size() == 1 && r.features.points[0].id == 7); // sent every frame
+            const auto &p = r.features.points[0];
+            assert(has_right(p) == (raws[frame] != 0));
+            assert(r.survived == (frame > 0 ? 1u : 0u));
+            if (frame > 0) // left velocity is continuous across the dropout: 2 px per frame
+                assert(std::abs(p.left[4] - (2 / F) / dt) < 1e-9 && p.left[5] == 0);
+            if (frame == 4) // right observation is back, but there is no previous right position
+                assert(has_right(p) && p.right[4] == 0 && p.right[5] == 0);
+            if (frame == 5)
+                assert(std::abs(p.right[4] - (2 / F) / dt) < 1e-9);
+            assert(receiver_accepts(r.features, 1, why));
+            pl = r.left;
+            pr = r.right;
+        }
+    }
+
+    // === 4. Limits ==========================================================================
+    {
+        DisparityFormat fine;
+        assert(subpixel_scale_usable(95, 760, 3, fine));
+        std::vector<uint8_t> d16(640 * 400 * 2, 0);
+        std::vector<Corner> corners;
+        for (int i = 0; i < 100; ++i) { // 100 corners with depth
+            corners.push_back({uint32_t(1000 + i), 20.0 + 6 * i, 100});
+            put16(d16, 20 + 6 * i, 100, 40);
+        }
+        for (int i = 0; i < 100; ++i) // 100 without, ids interleaved in the list
+            corners.insert(corners.begin() + 2 * i, {uint32_t(i), 20.0 + 6 * i, 300});
+        FrameOptions on;
+        on.left_only_max = 60;
+        auto r = build_features(corners, d16.data(), fine, g, on, {}, {}, false, 0);
+        assert(r.features.stats.stereo == 100 && r.left_only == 20); // capacity 120: depth first
+        assert(r.features.points.size() == 120 && receiver_accepts(r.features, 200, why));
+        on.left_only_max = 10;
+        r = build_features(corners, d16.data(), fine, g, on, {}, {}, false, 0);
+        assert(r.left_only == 10 && r.features.points[100].id == 0 && r.features.points[109].id == 9);
+        // a repeated id never reaches the packet (the receiver would reject the whole packet)
+        r = build_features({{5, 100, 100}, {5, 200, 200}, {6, 300, 300}}, d16.data(), fine, g, FrameOptions(),
+                           {}, {}, false, 0);
+        assert(r.features.points.size() == 2 && receiver_accepts(r.features, 3, why));
+        put16(d16, 400, 20, 80);
+        put16(d16, 500, 20, 160); // the same for two corners that both have a depth: first one wins
+        r = build_features({{5, 400, 20}, {5, 500, 20}, {6, 300, 300}}, d16.data(), fine, g, FrameOptions(),
+                           {}, {}, false, 0);
+        assert(r.features.points.size() == 2 && r.features.stats.stereo == 1);
+        assert(r.features.points[0].id == 5 && r.features.points[0].left[2] == 400);
+        assert(receiver_accepts(r.features, 3, why));
+        // out-of-image and non-finite corners are skipped, as before
+        r = build_features({{1, -1, 5}, {2, 640, 5}, {3, 5, 400}, {4, std::nan(""), 5}, {5, 639.4, 399.4}},
+                           d16.data(), fine, g, FrameOptions(), {}, {}, false, 0);
+        assert(r.features.points.size() == 1 && r.features.points[0].id == 5 && r.left.size() == 1);
+        // a value the format cannot produce is not used as a depth, and it is counted
+        put16(d16, 50, 50, 7600);
+        r = build_features({{9, 50, 50}}, d16.data(), fine, g, FrameOptions(), {}, {}, false, 0);
+        assert(r.disparity_range == 1 && r.features.stats.stereo == 0 && r.left_only == 1);
+        // empty frame
+        r = build_features({}, d16.data(), fine, g, FrameOptions(), {}, {}, false, 0);
+        assert(r.features.points.empty() && receiver_accepts(r.features, 0, why));
+    }
+    std::cout << "PASS: frame features: identical to the previous output with both options off (400 random "
+                 "frames), far scene, disparity dropout keeps the track, capacity and limits\n";
+}

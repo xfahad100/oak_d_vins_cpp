@@ -45,3 +45,12 @@ the existing pixel tolerances, 120-feature targets and MJPEG preview remain.
 ### Dense stereo correspondence update
 
 Accepted pairs now use the existing LR-checked, rectified-left disparity as the measured right correspondence `(left_x - disparity, left_y)`. A separate right-corner detection is no longer required. Zero/invalid disparity and out-of-frame correspondences remain rejected. `TRACK` identifies this path with `stereo_source=lr_checked_disparity`. Keep the configured disparity alignment, LR checking and integer disparity units.
+
+### Far scenes: sub-pixel disparity and left-only corners
+
+The paragraph above describes whole-pixel mode. Two optional settings in `config/tracker.conf` change what happens when the scene is far away (both on by default, both can be switched off):
+
+- `stereo_subpixel = true`: the disparity image has 1/8 px steps instead of whole pixels, so corners between 32 m and 63 m get a depth. The frame is 16-bit.
+- `left_only_max = 40`: a corner without a usable disparity is no longer dropped. It is sent without a right observation and without depth (`depth = 0` in the packet), and VINS tracks it in the left image only.
+
+`TRACK stereo=` is still the number of corners sent **with** depth; `left_only=` is the number sent without; `subpixel=` shows the mode actually in use; `disparity_range=` must stay 0 (it counts disparity values the mode cannot produce). VINS must be built from the matching patch set: an older VINS rejects packets that contain left-only corners.
