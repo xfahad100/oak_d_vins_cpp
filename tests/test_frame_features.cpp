@@ -1,5 +1,6 @@
 // The per-frame corner logic of the tracker, without a camera.
 #include "../frame_features.hpp"
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 #include <random>
@@ -95,6 +96,7 @@ int main() {
         DisparityFormat whole;
         FrameOptions off;
         off.left_only_max = 0;
+        off.max_sent = 120;
         size_t frames = 0, points = 0;
         TrackMap pl, pr;
         for (int frame = 0; frame < 400; ++frame) {
@@ -112,7 +114,7 @@ int main() {
             const bool velocities = frame % 11 != 0;
             const auto was = old_loop(corners, disp, pl, pr, velocities, 0.05);
             const auto now = build_features(corners, disp.data(), whole, g, off, pl, pr, velocities, 0.05);
-            assert(now.left_only == 0 && now.disparity_range == 0 && now.survived == was.survived);
+            assert(now.left_only == 0 && now.disparity_range == 0 && now.survived == was.survived && now.capped == 0);
             assert(now.left == was.left && now.right == was.right);
             Features a = was.features, b = now.features;
             a.stats.tracked = b.stats.tracked = uint32_t(corners.size());
@@ -157,6 +159,7 @@ int main() {
 
         FrameOptions off, on;
         off.left_only_max = 0;
+        off.max_sent = on.max_sent = 120;
         on.left_only_max = 60; // room for every corner of this scene
         // before: 3 corners reach VINS; its limit is min_stereo = 10 -> not healthy, as in the flight
         auto r = build_features(corners, d8.data(), whole, g, off, {}, {}, false, 0);
@@ -195,11 +198,14 @@ int main() {
         strict.min_disparity_px = 1.0;
         r = build_features(corners, d16.data(), fine, g, strict, {}, {}, false, 0);
         assert(r.features.stats.stereo == 3 && r.features.points.size() == 48 && r.left_only == 45);
-        // the shipped defaults: 0.5 px threshold, at most 40 left-only corners
-        assert(FrameOptions().min_disparity_px == 0.5 && FrameOptions().left_only_max == 40);
+        // the shipped defaults: 0.5 px threshold, at most 40 left-only corners, at most 50 in total
+        assert(FrameOptions().min_disparity_px == 0.5 && FrameOptions().left_only_max == 40 &&
+               FrameOptions().max_sent == 50);
         r = build_features(corners, d8.data(), whole, g, FrameOptions(), {}, {}, false, 0);
         assert(r.features.stats.stereo == 3 && r.left_only == 40 && r.features.points.size() == 43);
         assert(receiver_accepts(r.features, tracked, why));
+        r = build_features(corners, d16.data(), fine, g, FrameOptions(), {}, {}, false, 0);
+        assert(r.features.stats.stereo == 23 && r.left_only == 25 && r.features.points.size() == 48 && r.capped == 0);
     }
 
     // === 3. A track that loses and regains its disparity is one unbroken track ================
@@ -245,6 +251,7 @@ int main() {
             corners.insert(corners.begin() + 2 * i, {uint32_t(i), 20.0 + 6 * i, 300});
         FrameOptions on;
         on.left_only_max = 60;
+        on.max_sent = 120;
         auto r = build_features(corners, d16.data(), fine, g, on, {}, {}, false, 0);
         assert(r.features.stats.stereo == 100 && r.left_only == 20); // capacity 120: depth first
         assert(r.features.points.size() == 120 && receiver_accepts(r.features, 200, why));
@@ -274,6 +281,114 @@ int main() {
         r = build_features({}, d16.data(), fine, g, FrameOptions(), {}, {}, false, 0);
         assert(r.features.points.empty() && receiver_accepts(r.features, 0, why));
     }
+    // === 5. The cap on corners per frame (VINS load) ==========================================
+    {
+        DisparityFormat fine;
+        assert(subpixel_scale_usable(95, 760, 3, fine));
+        // The 23 Nov bench scene: about 90 corners with depth and 10 without.
+        std::vector<uint8_t> d16(640 * 400 * 2, 0);
+        std::vector<Corner> corners;
+        std::mt19937 rng(7);
+        std::vector<uint32_t> depth_ids, far_ids;
+        for (int i = 0; i < 90; ++i)
+            depth_ids.push_back(uint32_t(1000 + 3 * i));
+        for (int i = 0; i < 10; ++i)
+            far_ids.push_back(uint32_t(500 + i)); // older than every depth corner
+        std::vector<std::pair<uint32_t, bool>> all;
+        for (uint32_t id : depth_ids)
+            all.push_back({id, true});
+        for (uint32_t id : far_ids)
+            all.push_back({id, false});
+        std::shuffle(all.begin(), all.end(), rng); // the camera's order is not id order
+        for (size_t i = 0; i < all.size(); ++i) {
+            const int col = 20 + 6 * int(i), row = 40 + 3 * int(i);
+            corners.push_back({all[i].first, double(col), double(row)});
+            if (all[i].second)
+                put16(d16, col, row, 80); // 10 px = 3.2 m
+        }
+        // default cap 50: the 50 longest-tracked depth corners, no room for left-only ones
+        auto r = build_features(corners, d16.data(), fine, g, FrameOptions(), {}, {}, false, 0);
+        assert(r.features.points.size() == 50 && r.features.stats.stereo == 50);
+        assert(r.left_only == 0 && r.capped == 40 && r.features.stats.disparity == 90);
+        std::set<uint32_t> sent;
+        for (const auto &p : r.features.points) {
+            assert(has_right(p) && p.id >= 1000 && p.id < 1000 + 3 * 50); // the 50 lowest depth ids
+            sent.insert(p.id);
+        }
+        assert(sent.size() == 50 && r.right.size() == 50 && r.left.size() == 100);
+        assert(receiver_accepts(r.features, 100, why));
+        // kept in the camera's order (as before), not re-sorted
+        size_t k = 0;
+        for (const auto &c : corners)
+            if (sent.count(c.id))
+                assert(r.features.points[k++].id == c.id);
+        // stable: the next frame, with one chosen corner lost and three new ones, keeps the other 49
+        auto next = corners;
+        next.erase(std::find_if(next.begin(), next.end(), [](const Corner &c) { return c.id == 1030; }));
+        for (int i = 0; i < 3; ++i) {
+            next.push_back({uint32_t(5000 + i), 600.0 + 10 * i, 380});
+            put16(d16, 600 + 10 * i, 380, 80);
+        }
+        auto r2 = build_features(next, d16.data(), fine, g, FrameOptions(), r.left, r.right, true, 0.05);
+        std::set<uint32_t> sent2;
+        for (const auto &p : r2.features.points)
+            sent2.insert(p.id);
+        size_t common = 0;
+        for (uint32_t id : sent)
+            common += sent2.count(id);
+        assert(r2.features.points.size() == 50 && common == 49 && sent2.count(1150) && !sent2.count(5000));
+        // a cap above the depth count leaves room for left-only corners, up to the cap
+        FrameOptions o;
+        o.max_sent = 95;
+        r = build_features(corners, d16.data(), fine, g, o, {}, {}, false, 0);
+        assert(r.features.stats.stereo == 90 && r.left_only == 5 && r.features.points.size() == 95 && r.capped == 0);
+        o.max_sent = 120;
+        r = build_features(corners, d16.data(), fine, g, o, {}, {}, false, 0);
+        assert(r.features.stats.stereo == 90 && r.left_only == 10 && r.features.points.size() == 100);
+        o.max_sent = 500; // never beyond the packet capacity
+        r = build_features(corners, d16.data(), fine, g, o, {}, {}, false, 0);
+        assert(r.features.points.size() == 100);
+        {
+            std::vector<uint8_t> big(640 * 400 * 2, 0);
+            std::vector<Corner> many; // 130 depth corners: more than a packet can hold
+            for (int i = 0; i < 130; ++i) {
+                many.push_back({uint32_t(i), 10.0 + 4 * i, 100.0 + (i % 3) * 50});
+                put16(big, 10 + 4 * i, 100 + (i % 3) * 50, 80);
+            }
+            o.max_sent = 500;
+            const auto x = build_features(many, big.data(), fine, g, o, {}, {}, false, 0);
+            assert(x.features.points.size() == 120 && x.capped == 10 && receiver_accepts(x.features, 130, why));
+        }
+        o.max_sent = 20;
+        r = build_features(corners, d16.data(), fine, g, o, {}, {}, false, 0);
+        assert(r.features.points.size() == 20 && r.features.stats.stereo == 20 && r.capped == 70);
+        assert(receiver_accepts(r.features, 100, why));
+        // a far scene under the cap: few depth corners, left-only ones fill up to left_only_max
+        std::vector<uint8_t> empty(640 * 400 * 2, 0);
+        r = build_features(corners, empty.data(), fine, g, FrameOptions(), {}, {}, false, 0);
+        assert(r.features.stats.stereo == 0 && r.left_only == 40 && r.features.points.size() == 40);
+        o = FrameOptions();
+        o.left_only_max = 120;
+        r = build_features(corners, empty.data(), fine, g, o, {}, {}, false, 0);
+        assert(r.left_only == 50 && r.features.points.size() == 50); // the cap still holds
+        // over many random frames the packet never exceeds the cap and always decodes
+        std::uniform_int_distribution<int> un(0, 119), ud(0, 3);
+        for (int frame = 0; frame < 300; ++frame) {
+            std::vector<uint8_t> d(640 * 400 * 2, 0);
+            std::vector<Corner> cs;
+            const int n = un(rng);
+            for (int i = 0; i < n; ++i) {
+                const int col = 5 + (i * 37) % 630, row = 5 + (i * 53) % 390;
+                cs.push_back({uint32_t(frame * 7 + i), double(col), double(row)});
+                if (ud(rng))
+                    put16(d, col, row, uint32_t(4 + un(rng)));
+            }
+            const auto x = build_features(cs, d.data(), fine, g, FrameOptions(), {}, {}, false, 0);
+            assert(x.features.points.size() <= 50 && x.left_only <= 40);
+            assert(x.features.stats.stereo + x.left_only == x.features.points.size());
+            assert(receiver_accepts(x.features, uint32_t(cs.size()), why));
+        }
+    }
     std::cout << "PASS: frame features: identical to the previous output with both options off (400 random "
-                 "frames), far scene, disparity dropout keeps the track, capacity and limits\n";
+                 "frames), far scene, disparity dropout keeps the track, capacity and limits, cap on corners per frame\n";
 }

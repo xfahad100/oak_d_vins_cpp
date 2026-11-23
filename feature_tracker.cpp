@@ -82,6 +82,8 @@ int main(int argc, char **argv) {
         const bool want_subpixel = c.boolean("stereo_subpixel", true);
         const double min_disparity = c.number("min_stereo_disparity_px", 0.5, 0.125, 8);
         const size_t left_only_max = size_t(c.number("left_only_max", 40, 0, double(max_features)));
+        // Bounds the work VINS has per frame, whatever the scene (see config/tracker.conf).
+        const size_t max_sent = size_t(c.number("max_corners_sent", 50, 20, double(max_features)));
         const auto log_options = read_log_options(c);
         c.finish();
         // One timestamped file per process start (see session_log.hpp). Never fatal.
@@ -158,7 +160,8 @@ int main(int argc, char **argv) {
                         << " disparity_scale=" << disparity_format.scale
                         << " disparity_max_raw=" << disparity_format.max_raw
                         << " min_stereo_disparity_px=" << min_disparity
-                        << " left_only_max=" << left_only_max;
+                        << " left_only_max=" << left_only_max
+                        << " max_corners_sent=" << max_sent;
             std::cout << stereo_line.str() << '\n';
             log_line(LogLevel::Info, "stereo", stereo_line.str());
         }
@@ -205,6 +208,7 @@ int main(int argc, char **argv) {
         FrameOptions frame_options;
         frame_options.min_disparity_px = min_disparity;
         frame_options.left_only_max = left_only_max;
+        frame_options.max_sent = max_sent;
         auto ql = device.getOutputQueue("left", 8, false),
              qr = device.getOutputQueue("right", 8, false),
              qd = device.getOutputQueue("disparity", 8, false),
@@ -220,7 +224,7 @@ int main(int argc, char **argv) {
         uint64_t previous_sensor = 0, last_imu = 0, last_frame = 0, last_left = 0, last_right = 0,
                  last_disp = 0, last_status = 0, started = monotonic_ns(), send_errors = 0,
                  invalid = 0, disparity_range = 0;
-        uint32_t sent_left_only = 0;
+        uint32_t sent_left_only = 0, capped = 0;
         const DisparityFormat whole_pixel_format; // 8-bit, 1 unit = 1 px
         bool subpixel_fallback_logged = false;
         int64_t last_sequence = -1;
@@ -358,6 +362,7 @@ int main(int argc, char **argv) {
                 auto current_left = std::move(built.left), current_right = std::move(built.right);
                 const uint32_t survived = built.survived;
                 sent_left_only = built.left_only;
+                capped = built.capped;
                 disparity_range += built.disparity_range;
                 if (last_sequence >= 0 && group.seq > last_sequence + 1)
                     stats.dropped += uint32_t(group.seq - last_sequence - 1);
@@ -414,6 +419,7 @@ int main(int argc, char **argv) {
                            << " ipc_errors=" << send_errors
                            << " stereo_source=lr_checked_disparity"
                            << " left_only=" << sent_left_only
+                           << " capped=" << capped
                            << " subpixel=" << int(disparity_format.subpixel && !subpixel_fallback_logged)
                            << " disparity_range=" << disparity_range;
                 std::cout << track_line.str() << '\n';

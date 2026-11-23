@@ -53,4 +53,6 @@ The paragraph above describes whole-pixel mode. Two optional settings in `config
 - `stereo_subpixel = true`: the disparity image has 1/8 px steps instead of whole pixels, so corners between 32 m and 63 m get a depth. The frame is 16-bit.
 - `left_only_max = 40`: a corner without a usable disparity is no longer dropped. It is sent without a right observation and without depth (`depth = 0` in the packet), and VINS tracks it in the left image only.
 
+- `max_corners_sent = 50`: the most corners sent to VINS per frame, depth and left-only together, so that the VINS solve time does not depend on how many corners the scene happens to have. Depth corners go first; beyond the cap the longest-tracked ones are kept. `TRACK capped=` counts the depth corners left out.
+
 `TRACK stereo=` is still the number of corners sent **with** depth; `left_only=` is the number sent without; `subpixel=` shows the mode actually in use; `disparity_range=` must stay 0 (it counts disparity values the mode cannot produce). VINS must be built from the matching patch set: an older VINS rejects packets that contain left-only corners.

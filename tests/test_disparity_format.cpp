@@ -89,6 +89,12 @@ int main() {
     // Stable over time: while corner 3 is tracked it stays selected, whatever else appears.
     assert(select_left_only({3, 5, 7, 9, 11, 13}, 0, 3, 120) == (Ids{3, 5, 7}));
     assert(select_left_only({3, 7, 9, 11, 13, 15}, 0, 3, 120) == (Ids{3, 7, 9})); // 5 lost, 15 new
+    // --- which depth corners are kept under the cap ---------------------------------------------
+    assert(select_with_depth({9, 3, 7, 5}, 10) == (Ids{3, 5, 7, 9}));
+    assert(select_with_depth({9, 3, 7, 5}, 4) == (Ids{3, 5, 7, 9}));
+    assert(select_with_depth({9, 3, 7, 5}, 2) == (Ids{3, 5}));
+    assert(select_with_depth({9, 3, 7, 5}, 0).empty() && select_with_depth({}, 5).empty());
+    assert(select_with_depth({4, 4, 2}, 5) == (Ids{2, 4}));
     std::cout << "PASS: disparity format: frame size, sub-pixel scale check, 8/16-bit reads, "
-                 "out-of-range values, stereo threshold, left-only selection\n";
+                 "out-of-range values, stereo threshold, left-only selection, depth selection under the cap\n";
 }

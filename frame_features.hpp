@@ -17,6 +17,9 @@ struct FrameGeometry {
 struct FrameOptions {
     double min_disparity_px = 0.5; // below this a corner is too far for a stereo observation
     size_t left_only_max = 40;     // corners without depth added per frame; 0 = none (previous behaviour)
+    // Most corners sent per frame, depth and left-only together. VINS solve time grows with this
+    // number (Pi 4, 23 Nov bench: about 15 ms + 0.34 ms per corner), and it has 50 ms per frame.
+    size_t max_sent = 50;          // 120 = no cap beyond the packet capacity (previous behaviour)
 };
 using TrackMap = std::map<uint32_t, std::array<double, 2>>; // id -> normalized x,y
 struct FrameResult {
@@ -25,6 +28,7 @@ struct FrameResult {
     uint32_t survived = 0;        // corners that were also in the previous frame
     uint32_t left_only = 0;       // corners sent without depth
     uint32_t disparity_range = 0; // disparity values the configured format cannot produce
+    uint32_t capped = 0;          // corners with depth left out because of max_sent
 };
 
 inline FrameResult build_features(const std::vector<Corner> &corners, const uint8_t *disparity,
@@ -34,6 +38,7 @@ inline FrameResult build_features(const std::vector<Corner> &corners, const uint
     using navbridge::Feature;
     FrameResult out;
     std::map<uint32_t, Feature> left_only;
+    std::vector<Feature> with_depth_all; // every corner with a stereo observation, in camera order
     // Right correspondences come from LR-checked dense stereo. A second
     // independently detected corner is not required. A corner without a usable
     // disparity (too far, no match, occluded) is still sent, as a left-only
@@ -70,8 +75,6 @@ inline FrameResult build_features(const std::vector<Corner> &corners, const uint
             left_only.emplace(a.id, fp);
             continue;
         }
-        if (out.features.points.size() >= navbridge::max_features)
-            continue;
         fp.depth = g.f * g.baseline / disp;
         fp.right = {{(right_x - g.cx) / g.f, (y - g.cy) / g.f, right_x, y, 0, 0}};
         const auto right_before = previous_right.find(a.id);
@@ -79,15 +82,33 @@ inline FrameResult build_features(const std::vector<Corner> &corners, const uint
             fp.right[4] = (fp.right[0] - right_before->second[0]) / dt;
             fp.right[5] = (fp.right[1] - right_before->second[1]) / dt;
         }
-        out.right[a.id] = {{fp.right[0], fp.right[1]}};
-        out.features.points.push_back(fp);
+        with_depth_all.push_back(fp);
     }
+    // The cap on the whole packet. Corners with depth have priority; if even they exceed
+    // the cap, the longest-tracked ones are kept (in their original order). Whatever room is
+    // left goes to left-only corners.
+    const size_t capacity = std::min(options.max_sent, navbridge::max_features);
+    if (with_depth_all.size() > capacity) {
+        std::vector<uint32_t> ids;
+        ids.reserve(with_depth_all.size());
+        for (const auto &fp : with_depth_all)
+            ids.push_back(fp.id);
+        const auto keep = select_with_depth(ids, capacity);
+        for (const auto &fp : with_depth_all)
+            if (std::binary_search(keep.begin(), keep.end(), fp.id))
+                out.features.points.push_back(fp);
+        out.capped = uint32_t(with_depth_all.size() - out.features.points.size());
+    } else {
+        out.features.points = std::move(with_depth_all);
+    }
+    for (const auto &fp : out.features.points)
+        out.right[fp.id] = {{fp.right[0], fp.right[1]}};
     const uint32_t with_depth = uint32_t(out.features.points.size());
     std::vector<uint32_t> ids;
     ids.reserve(left_only.size());
     for (const auto &kv : left_only)
         ids.push_back(kv.first);
-    for (uint32_t id : select_left_only(ids, with_depth, options.left_only_max, navbridge::max_features))
+    for (uint32_t id : select_left_only(ids, with_depth, options.left_only_max, capacity))
         out.features.points.push_back(left_only[id]);
     out.left_only = uint32_t(out.features.points.size()) - with_depth;
     out.features.stats.stereo = with_depth; // corners that carry a right observation

@@ -98,6 +98,16 @@ inline bool stereo_observation(double left_x, double left_y, double disparity_px
            min_disparity_px > 0 && disparity_px >= min_disparity_px &&
            dense_stereo_right(left_x, left_y, disparity_px, width, height, right_x);
 }
+// Which corners WITH depth go into a packet when there are more than `limit`:
+// the lowest ids, i.e. the longest-tracked ones, so the chosen set changes only
+// when a chosen corner is lost. Returned sorted; all of them if they fit.
+inline std::vector<uint32_t> select_with_depth(std::vector<uint32_t> ids, size_t limit) {
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (ids.size() > limit)
+        ids.resize(limit);
+    return ids;
+}
 // Which left-only corners go into a packet that already holds `with_depth`
 // stereo corners: at most `limit` of them and never more than the packet
 // capacity. Lowest ids first: an id belongs to one corner for as long as the
