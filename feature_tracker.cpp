@@ -5,6 +5,7 @@
 #include "navbridge/session_log.hpp"
 #include "preview.hpp"
 #include "frame_features.hpp"
+#include "imu_shake.hpp"
 #include "stereo_pair.hpp"
 #include "calibration_report.hpp"
 #include <csignal>
@@ -84,6 +85,10 @@ int main(int argc, char **argv) {
         const size_t left_only_max = size_t(c.number("left_only_max", 40, 0, double(max_features)));
         // Bounds the work VINS has per frame, whatever the scene (see config/tracker.conf).
         const size_t max_sent = size_t(c.number("max_corners_sent", 50, 20, double(max_features)));
+        // Optional, off by default: keep corners near the vehicle out of the packet (grass in the
+        // prop wash, the vehicle's own guard). See config/tracker.conf.
+        const double ignore_nearer_m = c.number("ignore_nearer_than_m", 0, 0, 20);
+        const int ignore_bottom_px = int(c.number("ignore_bottom_px", 0, 0, 300));
         const auto log_options = read_log_options(c);
         c.finish();
         // One timestamped file per process start (see session_log.hpp). Never fatal.
@@ -161,7 +166,9 @@ int main(int argc, char **argv) {
                         << " disparity_max_raw=" << disparity_format.max_raw
                         << " min_stereo_disparity_px=" << min_disparity
                         << " left_only_max=" << left_only_max
-                        << " max_corners_sent=" << max_sent;
+                        << " max_corners_sent=" << max_sent
+                        << " ignore_nearer_than_m=" << ignore_nearer_m
+                        << " ignore_bottom_px=" << ignore_bottom_px;
             std::cout << stereo_line.str() << '\n';
             log_line(LogLevel::Info, "stereo", stereo_line.str());
         }
@@ -209,6 +216,8 @@ int main(int argc, char **argv) {
         frame_options.min_disparity_px = min_disparity;
         frame_options.left_only_max = left_only_max;
         frame_options.max_sent = max_sent;
+        frame_options.ignore_nearer_m = ignore_nearer_m;
+        frame_options.ignore_bottom_px = ignore_bottom_px;
         auto ql = device.getOutputQueue("left", 8, false),
              qr = device.getOutputQueue("right", 8, false),
              qd = device.getOutputQueue("disparity", 8, false),
@@ -225,6 +234,11 @@ int main(int argc, char **argv) {
                  last_disp = 0, last_status = 0, started = monotonic_ns(), send_errors = 0,
                  invalid = 0, disparity_range = 0;
         uint32_t sent_left_only = 0, capped = 0;
+        // For the TRACK line only: what the scene offered in the latest frame, and how hard the
+        // camera's IMU was shaken during the last second.
+        FrameResult scene;
+        ShakeMeter accel_meter, gyro_meter;
+        ShakeMeter::Result accel_shake, gyro_shake;
         const DisparityFormat whole_pixel_format; // 8-bit, 1 unit = 1 px
         bool subpixel_fallback_logged = false;
         int64_t last_sequence = -1;
@@ -256,6 +270,8 @@ int main(int argc, char **argv) {
                 for (const auto &sample : data->packets) {
                     const auto &a = sample.acceleroMeter;
                     const auto &g = sample.gyroscope;
+                    accel_meter.add(a.x, a.y, a.z);
+                    gyro_meter.add(g.x, g.y, g.z);
                     interpolator.angular_velocity({stamp(g.getTimestampDevice()),
                                                    stamp(g.getTimestamp()),
                                                    rotate(imu_rotation, {{g.x, g.y, g.z}})});
@@ -363,6 +379,13 @@ int main(int argc, char **argv) {
                 const uint32_t survived = built.survived;
                 sent_left_only = built.left_only;
                 capped = built.capped;
+                scene.depth_corners = built.depth_corners;
+                scene.depth_min_m = built.depth_min_m;
+                scene.depth_median_m = built.depth_median_m;
+                scene.depth_nearer_3m = built.depth_nearer_3m;
+                scene.depth_below_2px = built.depth_below_2px;
+                scene.ignored_near = built.ignored_near;
+                scene.ignored_bottom = built.ignored_bottom;
                 disparity_range += built.disparity_range;
                 if (last_sequence >= 0 && group.seq > last_sequence + 1)
                     stats.dropped += uint32_t(group.seq - last_sequence - 1);
@@ -409,6 +432,10 @@ int main(int argc, char **argv) {
                     h.flags |= ImuOK;
                 if (!send_packet(ipc, status_address, encode(h, stats)))
                     ++send_errors;
+                if (track_ticks % 10 == 0) { // once a second, just before the line that is logged
+                    accel_shake = accel_meter.take();
+                    gyro_shake = gyro_meter.take();
+                }
                 std::ostringstream track_line;
                 track_line << "TRACK flags=" << h.flags << " features=" << stats.tracked
                            << " stereo=" << stats.stereo << " disparity=" << stats.disparity
@@ -421,7 +448,14 @@ int main(int argc, char **argv) {
                            << " left_only=" << sent_left_only
                            << " capped=" << capped
                            << " subpixel=" << int(disparity_format.subpixel && !subpixel_fallback_logged)
-                           << " disparity_range=" << disparity_range;
+                           << " disparity_range=" << disparity_range
+                           << " acc_shake=" << accel_shake.rms << " acc_peak=" << accel_shake.peak
+                           << " gyro_shake=" << gyro_shake.rms
+                           << " depth_n=" << scene.depth_corners << " depth_min=" << scene.depth_min_m
+                           << " depth_med=" << scene.depth_median_m << " near3m=" << scene.depth_nearer_3m
+                           << " below2px=" << scene.depth_below_2px
+                           << " ignored_near=" << scene.ignored_near
+                           << " ignored_bottom=" << scene.ignored_bottom;
                 std::cout << track_line.str() << '\n';
                 // Session log: camera/IMU health on every change, full stats once a second
                 // (this block runs at 10 Hz; the journald line above is unchanged).

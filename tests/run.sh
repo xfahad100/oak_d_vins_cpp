@@ -14,5 +14,7 @@ ${CXX:-g++} -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-point
 ./build-tests/test_left_only_features
 ${CXX:-g++} -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude tests/test_frame_features.cpp -o build-tests/test_frame_features
 ./build-tests/test_frame_features
+${CXX:-g++} -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_imu_shake.cpp -o build-tests/test_imu_shake
+./build-tests/test_imu_shake
 ${CXX:-g++} -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -Iinclude tests/test_session_log.cpp -o build-tests/test_session_log
 ./build-tests/test_session_log

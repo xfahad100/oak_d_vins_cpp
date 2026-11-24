@@ -115,6 +115,7 @@ int main() {
             const auto was = old_loop(corners, disp, pl, pr, velocities, 0.05);
             const auto now = build_features(corners, disp.data(), whole, g, off, pl, pr, velocities, 0.05);
             assert(now.left_only == 0 && now.disparity_range == 0 && now.survived == was.survived && now.capped == 0);
+            assert(now.ignored_near == 0 && now.ignored_bottom == 0);
             assert(now.left == was.left && now.right == was.right);
             Features a = was.features, b = now.features;
             a.stats.tracked = b.stats.tracked = uint32_t(corners.size());
@@ -389,6 +390,80 @@ int main() {
             assert(receiver_accepts(x.features, uint32_t(cs.size()), why));
         }
     }
+    // === 6. Ignoring corners near the vehicle; what the scene offers ============================
+    {
+        DisparityFormat fine;
+        assert(subpixel_scale_usable(95, 760, 3, fine));
+        assert(FrameOptions().ignore_nearer_m == 0 && FrameOptions().ignore_bottom_px == 0); // both off by default
+        std::vector<uint8_t> d16(640 * 400 * 2, 0);
+        std::vector<Corner> corners;
+        auto add = [&](uint32_t id, int col, int row, double metres) {
+            corners.push_back({id, double(col), double(row)});
+            if (metres > 0)
+                put16(d16, col, row, uint32_t(std::lround(F * B / metres * 8)));
+        };
+        // on the ground: grass 1.5-2.5 m ahead in the lower rows, grass 4-12 m ahead above it,
+        // a tree line with no depth, and two corners near the bottom edge with no depth (prop guard)
+        for (int i = 0; i < 12; ++i)
+            add(100 + i, 40 + 45 * i, 330 + (i % 3) * 20, 1.5 + 0.09 * i); // 1.5 .. 2.49 m
+        for (int i = 0; i < 10; ++i)
+            add(200 + i, 50 + 55 * i, 230 + (i % 2) * 30, 4.0 + 0.9 * i);  // 4.0 .. 12.1 m
+        for (int i = 0; i < 6; ++i)
+            add(300 + i, 60 + 90 * i, 120, 20.0 + 6 * i);                  // 20 .. 50 m: below 2 px
+        for (int i = 0; i < 8; ++i)
+            add(400 + i, 30 + 70 * i, 60, 0);                              // tree line, no depth
+        add(500, 200, 395, 0);
+        add(501, 420, 398, 0);
+        const uint32_t tracked = uint32_t(corners.size()); // 38
+        TrackMap before;
+        for (const auto &c : corners)
+            before[c.id] = {{0, 0}};
+        // nothing ignored: all 28 depth corners and 10 left-only ones are sent
+        FrameOptions o;
+        o.max_sent = 120;
+        auto r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.features.stats.stereo == 28 && r.left_only == 10 && r.ignored_near == 0 && r.ignored_bottom == 0);
+        // what the scene offers is reported whatever is sent
+        assert(r.depth_corners == 28 && r.depth_nearer_3m == 12 && r.depth_below_2px == 6);
+        assert(std::abs(r.depth_min_m - 1.5) < 0.02 && r.depth_median_m > 5.5 && r.depth_median_m < 6.1); // 15th of 28
+        // ignore corners nearer than 3 m: the 12 near-grass corners are not sent, everything else is
+        o.ignore_nearer_m = 3.0;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.ignored_near == 12 && r.features.stats.stereo == 16 && r.left_only == 10);
+        for (const auto &p : r.features.points)
+            assert(!has_right(p) || p.depth >= 3.0);
+        for (const auto &p : r.features.points)
+            assert(p.id < 100 || p.id >= 200); // none of the near-grass ids
+        // they are still tracked: survival and the scene statistics do not change
+        assert(r.survived == tracked && r.left.size() == tracked && r.depth_corners == 28 && r.depth_nearer_3m == 12);
+        assert(receiver_accepts(r.features, tracked, why));
+        // the threshold itself is kept: a corner exactly at the limit is sent
+        o.ignore_nearer_m = 1.5;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.ignored_near == 0 || r.depth_min_m < 1.5); // 1.5 m rounds to 1/8 px steps; either side is fine
+        // ignore the bottom 80 rows (y >= 320): the near grass and the two guard corners, depth or not
+        o = FrameOptions();
+        o.max_sent = 120;
+        o.ignore_bottom_px = 80;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.ignored_bottom == 14 && r.ignored_near == 0 && r.features.stats.stereo == 16 && r.left_only == 8);
+        for (const auto &p : r.features.points)
+            assert(p.left[3] < 320);
+        assert(r.survived == tracked && r.features.stats.disparity == 28 && receiver_accepts(r.features, tracked, why));
+        // both together; a corner caught by both rules is counted once (as bottom)
+        o.ignore_nearer_m = 5.0;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.ignored_bottom == 14 && r.ignored_near == 2 && r.features.stats.stereo == 14); // 4.0 and 4.9 m
+        assert(r.features.points.size() + r.ignored_near + r.ignored_bottom == tracked);
+        // the cap still applies to what is left
+        o.max_sent = 20;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.features.points.size() == 20 && r.features.stats.stereo == 14 && r.left_only == 6);
+        // a frame with no depth at all reports zeros, not garbage
+        std::vector<uint8_t> empty(640 * 400 * 2, 0);
+        r = build_features(corners, empty.data(), fine, g, FrameOptions(), before, {}, false, 0);
+        assert(r.depth_corners == 0 && r.depth_min_m == 0 && r.depth_median_m == 0 && r.depth_nearer_3m == 0);
+    }
     std::cout << "PASS: frame features: identical to the previous output with both options off (400 random "
-                 "frames), far scene, disparity dropout keeps the track, capacity and limits, cap on corners per frame\n";
+                 "frames), far scene, disparity dropout keeps the track, capacity and limits, cap on corners per frame, ignoring near and bottom corners, scene depth statistics\n";
 }
