@@ -57,6 +57,8 @@ The paragraph above describes whole-pixel mode. Two optional settings in `config
 
 - `ignore_nearer_than_m` and `ignore_bottom_px` (both `0` = off): keep corners near the vehicle out of the packet, for testing whether blown grass or the vehicle's own guard upsets VINS at take-off.
 
+- `ignore_border_px` (`0` = off): keep corners within this many pixels of any edge of the picture out of the packet. Rectification leaves a thin black strip at the edge; a corner on it does not move with the scene and can carry a false, very near depth (logs of 5 Dec 2026: a corner at 0.27-0.28 m in an office and in flight at 2 m). `TRACK depth_min_x=` / `depth_min_y=` give the place of the nearest depth corner in the 640x400 picture, `depth_edge=` counts depth corners within 16 px of an edge, `sent_depth_min=` is the nearest depth actually sent, and `ignored_border=` counts the corners the rule left out.
+
 Once a second `TRACK` also reports, for diagnosis: `acc_shake=` and `gyro_shake=` (spread of the camera IMU's samples around their mean during that second, in m/s^2 and rad/s: 0 at rest, rising with vibration), `acc_peak=` (largest single deviation, shows knocks), and what the scene offered before any cap or ignore rule: `depth_n=` corners with a stereo depth, `depth_min=` and `depth_med=` in metres, `near3m=` nearer than 3 m, `below2px=` with less than 2 px disparity (beyond about 16 m).
 
 `TRACK stereo=` is still the number of corners sent **with** depth; `left_only=` is the number sent without; `subpixel=` shows the mode actually in use; `disparity_range=` must stay 0 (it counts disparity values the mode cannot produce). VINS must be built from the matching patch set: an older VINS rejects packets that contain left-only corners.

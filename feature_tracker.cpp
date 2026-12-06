@@ -89,6 +89,9 @@ int main(int argc, char **argv) {
         // prop wash, the vehicle's own guard). See config/tracker.conf.
         const double ignore_nearer_m = c.number("ignore_nearer_than_m", 0, 0, 20);
         const int ignore_bottom_px = int(c.number("ignore_bottom_px", 0, 0, 300));
+        // Optional, off by default: keep corners at the edge of the picture out of the packet
+        // (the black strip left by rectification gives false depths there).
+        const int ignore_border_px = int(c.number("ignore_border_px", 0, 0, 100));
         const auto log_options = read_log_options(c);
         c.finish();
         // One timestamped file per process start (see session_log.hpp). Never fatal.
@@ -168,7 +171,8 @@ int main(int argc, char **argv) {
                         << " left_only_max=" << left_only_max
                         << " max_corners_sent=" << max_sent
                         << " ignore_nearer_than_m=" << ignore_nearer_m
-                        << " ignore_bottom_px=" << ignore_bottom_px;
+                        << " ignore_bottom_px=" << ignore_bottom_px
+                        << " ignore_border_px=" << ignore_border_px;
             std::cout << stereo_line.str() << '\n';
             log_line(LogLevel::Info, "stereo", stereo_line.str());
         }
@@ -218,6 +222,7 @@ int main(int argc, char **argv) {
         frame_options.max_sent = max_sent;
         frame_options.ignore_nearer_m = ignore_nearer_m;
         frame_options.ignore_bottom_px = ignore_bottom_px;
+        frame_options.ignore_border_px = ignore_border_px;
         auto ql = device.getOutputQueue("left", 8, false),
              qr = device.getOutputQueue("right", 8, false),
              qd = device.getOutputQueue("disparity", 8, false),
@@ -386,6 +391,11 @@ int main(int argc, char **argv) {
                 scene.depth_below_2px = built.depth_below_2px;
                 scene.ignored_near = built.ignored_near;
                 scene.ignored_bottom = built.ignored_bottom;
+                scene.ignored_border = built.ignored_border;
+                scene.depth_min_x = built.depth_min_x;
+                scene.depth_min_y = built.depth_min_y;
+                scene.depth_edge = built.depth_edge;
+                scene.sent_depth_min_m = built.sent_depth_min_m;
                 disparity_range += built.disparity_range;
                 if (last_sequence >= 0 && group.seq > last_sequence + 1)
                     stats.dropped += uint32_t(group.seq - last_sequence - 1);
@@ -455,7 +465,11 @@ int main(int argc, char **argv) {
                            << " depth_med=" << scene.depth_median_m << " near3m=" << scene.depth_nearer_3m
                            << " below2px=" << scene.depth_below_2px
                            << " ignored_near=" << scene.ignored_near
-                           << " ignored_bottom=" << scene.ignored_bottom;
+                           << " ignored_bottom=" << scene.ignored_bottom
+                           << " ignored_border=" << scene.ignored_border
+                           << " depth_min_x=" << scene.depth_min_x << " depth_min_y=" << scene.depth_min_y
+                           << " depth_edge=" << scene.depth_edge
+                           << " sent_depth_min=" << scene.sent_depth_min_m;
                 std::cout << track_line.str() << '\n';
                 // Session log: camera/IMU health on every change, full stats once a second
                 // (this block runs at 10 Hz; the journald line above is unchanged).

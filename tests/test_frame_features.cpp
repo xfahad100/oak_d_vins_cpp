@@ -463,7 +463,110 @@ int main() {
         std::vector<uint8_t> empty(640 * 400 * 2, 0);
         r = build_features(corners, empty.data(), fine, g, FrameOptions(), before, {}, false, 0);
         assert(r.depth_corners == 0 && r.depth_min_m == 0 && r.depth_median_m == 0 && r.depth_nearer_3m == 0);
+        assert(r.depth_min_x == 0 && r.depth_min_y == 0 && r.depth_edge == 0 && r.sent_depth_min_m == 0);
+    }
+    // === 7. Corners at the edge of the picture; where the nearest corner is ====================
+    {
+        DisparityFormat fine;
+        assert(subpixel_scale_usable(95, 760, 3, fine));
+        assert(FrameOptions().ignore_border_px == 0); // off by default
+        // the edge test itself: left/top are "below margin", right/bottom are "from size - margin"
+        assert(!near_picture_edge(320, 200, 0, 640, 400) && !near_picture_edge(0, 0, 0, 640, 400)); // 0 = off
+        assert(near_picture_edge(11.9, 200, 12, 640, 400) && !near_picture_edge(12, 200, 12, 640, 400));
+        assert(near_picture_edge(320, 11.9, 12, 640, 400) && !near_picture_edge(320, 12, 12, 640, 400));
+        assert(near_picture_edge(628, 200, 12, 640, 400) && !near_picture_edge(627.9, 200, 12, 640, 400));
+        assert(near_picture_edge(320, 388, 12, 640, 400) && !near_picture_edge(320, 387.9, 12, 640, 400));
+        std::vector<uint8_t> d16(640 * 400 * 2, 0);
+        std::vector<Corner> corners;
+        auto add = [&](uint32_t id, int col, int row, double metres) {
+            corners.push_back({id, double(col), double(row)});
+            if (metres > 0)
+                put16(d16, col, row, uint32_t(std::lround(F * B / metres * 8)));
+        };
+        // The flight of 5 December in small: a scene 4-14 m away, a far tree line without depth,
+        // and corners on the black strip at the right and bottom edges. Two of the strip corners
+        // carry a false depth of about 0.44 m (the largest disparity this test geometry allows
+        // near that edge is not needed: any near value will do).
+        for (int i = 0; i < 12; ++i)
+            add(100 + i, 60 + 45 * i, 150 + (i % 4) * 50, 4.0 + 0.9 * i); // 4.0 .. 13.9 m, well inside
+        for (int i = 0; i < 6; ++i)
+            add(200 + i, 80 + 90 * i, 60, 0);                             // tree line, no depth
+        add(300, 634, 120, 0.44);  // right strip, false near depth
+        add(301, 632, 260, 0.45);  // right strip, false near depth
+        add(302, 636, 330, 0);     // right strip, no depth
+        add(303, 300, 397, 0);     // bottom strip, no depth
+        add(304, 4, 200, 0);       // left edge, no depth
+        add(305, 320, 3, 0);       // top edge, no depth
+        add(306, 620, 200, 6.0);   // 20 px from the right edge: real scene, must stay with a 12 px rule
+        const uint32_t tracked = uint32_t(corners.size()); // 25
+        TrackMap before;
+        for (const auto &c : corners)
+            before[c.id] = {{0, 0}};
+        FrameOptions o;
+        o.max_sent = 120;
+        // rule off: everything is sent, and the report shows where the nearest corner sits
+        auto r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.features.points.size() == tracked && r.ignored_border == 0);
+        assert(r.features.stats.stereo == 15 && r.left_only == 10 && r.depth_corners == 15);
+        assert(std::abs(r.depth_min_m - 0.44) < 0.005 && r.depth_min_x == 634 && r.depth_min_y == 120);
+        assert(r.depth_edge == 2);                              // 300 and 301; 306 is 20 px from the edge
+        assert(std::abs(r.sent_depth_min_m - r.depth_min_m) < 1e-12); // the false corner was sent
+        // rule on, 12 px: the six edge corners are not sent, the scene and the 20-px corner are
+        o.ignore_border_px = 12;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.ignored_border == 6 && r.ignored_bottom == 0 && r.ignored_near == 0);
+        assert(r.features.stats.stereo == 13 && r.left_only == 6 && r.features.points.size() == 19);
+        for (const auto &p : r.features.points) {
+            assert(p.id < 300 || p.id == 306);
+            assert(p.left[2] >= 12 && p.left[2] < 628 && p.left[3] >= 12 && p.left[3] < 388);
+        }
+        // the report still describes the whole scene, so the false corner stays visible in the log...
+        assert(r.depth_corners == 15 && std::abs(r.depth_min_m - 0.44) < 0.005 && r.depth_min_x == 634 && r.depth_edge == 2);
+        // ...and sent_depth_min shows it no longer reaches VINS
+        assert(std::abs(r.sent_depth_min_m - 4.0) < 0.05);
+        // edge corners are still tracked: survival is unchanged, the packet is valid
+        assert(r.survived == tracked && r.left.size() == tracked && receiver_accepts(r.features, tracked, why));
+        assert(r.features.points.size() + r.ignored_border == tracked);
+        // a wider rule takes the 20-px corner too
+        o.ignore_border_px = 24;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.ignored_border == 7 && r.features.stats.stereo == 12);
+        // with the bottom rule as well, a corner caught by both is counted once, as bottom
+        o.ignore_border_px = 12;
+        o.ignore_bottom_px = 80; // y >= 320: 302 (right strip, row 330), 303 (bottom strip) and 100+i rows 300..: none
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.ignored_bottom == 2 && r.ignored_border == 4);
+        assert(r.features.points.size() + r.ignored_border + r.ignored_bottom == tracked);
+        // with the near rule: an edge corner with a near depth is counted as border, not near
+        o = FrameOptions();
+        o.max_sent = 120;
+        o.ignore_border_px = 12;
+        o.ignore_nearer_m = 1.0;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.ignored_border == 6 && r.ignored_near == 0);
+        // the near rule alone would also catch the two false corners, but only those with depth
+        o.ignore_border_px = 0;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.ignored_near == 2 && r.ignored_border == 0 && r.left_only == 10);
+        // sent_depth_min follows the cap too: with room for 5 corners the 5 longest-tracked depth corners go
+        o = FrameOptions();
+        o.max_sent = 20;
+        o.left_only_max = 0;
+        o.ignore_border_px = 12;
+        r = build_features(corners, d16.data(), fine, g, o, before, {}, false, 0);
+        assert(r.features.stats.stereo == 13 && r.left_only == 0);
+        double nearest = 1e9;
+        for (const auto &p : r.features.points)
+            nearest = std::min(nearest, double(p.depth));
+        assert(std::abs(r.sent_depth_min_m - nearest) < 1e-12);
+        // the nearest-corner report picks the first of two equal depths and never a left-only corner
+        std::vector<uint8_t> d2(640 * 400 * 2, 0);
+        std::vector<Corner> two = {{1, 100, 100}, {2, 500, 300}, {3, 50, 50}};
+        put16(d2, 100, 100, 160);
+        put16(d2, 500, 300, 160);
+        r = build_features(two, d2.data(), fine, g, FrameOptions(), {}, {}, false, 0);
+        assert(r.depth_corners == 2 && r.depth_min_x == 100 && r.depth_min_y == 100);
     }
     std::cout << "PASS: frame features: identical to the previous output with both options off (400 random "
-                 "frames), far scene, disparity dropout keeps the track, capacity and limits, cap on corners per frame, ignoring near and bottom corners, scene depth statistics\n";
+                 "frames), far scene, disparity dropout keeps the track, capacity and limits, cap on corners per frame, ignoring near and bottom corners, scene depth statistics, corners at the picture edge and where the nearest corner is\n";
 }
