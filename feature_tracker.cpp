@@ -4,6 +4,7 @@
 #include "navbridge/sensors.hpp"
 #include "navbridge/session_log.hpp"
 #include "preview.hpp"
+static double track_exposure_s = 0; static int track_iso = 0;
 #include "frame_features.hpp"
 #include "imu_shake.hpp"
 #include "stereo_pair.hpp"
@@ -356,7 +357,7 @@ int main(int argc, char **argv) {
                     ++invalid;
                     continue;
                 }
-                const int64_t correction = int64_t(exposure_fraction * exposure * 1e9);
+                const int64_t correction = int64_t(exposure_fraction * exposure * 1e9); track_exposure_s = exposure; track_iso = int(group.disparity->getSensitivity());
                 const int64_t sensor = int64_t(group.lt) + correction,
                               host = int64_t(stamp(group.left->getTimestamp())) + correction;
                 if (sensor <= 0 || host <= 0 || uint64_t(host) > now + 2000000 ||
@@ -469,7 +470,7 @@ int main(int argc, char **argv) {
                            << " ignored_border=" << scene.ignored_border
                            << " depth_min_x=" << scene.depth_min_x << " depth_min_y=" << scene.depth_min_y
                            << " depth_edge=" << scene.depth_edge
-                           << " sent_depth_min=" << scene.sent_depth_min_m;
+                           << " sent_depth_min=" << scene.sent_depth_min_m << " exposure_ms=" << track_exposure_s * 1e3 << " iso=" << track_iso;
                 std::cout << track_line.str() << '\n';
                 // Session log: camera/IMU health on every change, full stats once a second
                 // (this block runs at 10 Hz; the journald line above is unchanged).

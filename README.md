@@ -62,3 +62,7 @@ The paragraph above describes whole-pixel mode. Two optional settings in `config
 Once a second `TRACK` also reports, for diagnosis: `acc_shake=` and `gyro_shake=` (spread of the camera IMU's samples around their mean during that second, in m/s^2 and rad/s: 0 at rest, rising with vibration), `acc_peak=` (largest single deviation, shows knocks), and what the scene offered before any cap or ignore rule: `depth_n=` corners with a stereo depth, `depth_min=` and `depth_med=` in metres, `near3m=` nearer than 3 m, `below2px=` with less than 2 px disparity (beyond about 16 m).
 
 `TRACK stereo=` is still the number of corners sent **with** depth; `left_only=` is the number sent without; `subpixel=` shows the mode actually in use; `disparity_range=` must stay 0 (it counts disparity values the mode cannot produce). VINS must be built from the matching patch set: an older VINS rejects packets that contain left-only corners.
+
+### Exposure in the log
+
+`TRACK` ends with `exposure_ms=` and `iso=`: the exposure time and sensor gain of the most recent frame, as the camera reports them with the depth frame. A long exposure smears corners while the camera turns (10 ms at 60 deg/s is about 4 pixels with this lens). Indoors the camera chose about 10 ms (logs of 7 Dec 2026); in daylight 0.2 ms (flight of 8 Dec 2026). `iso` reads 0 if the device does not pass the value on.
