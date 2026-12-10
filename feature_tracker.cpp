@@ -94,6 +94,7 @@ int main(int argc, char **argv) {
         // (the black strip left by rectification gives false depths there).
         const int ignore_border_px = int(c.number("ignore_border_px", 0, 0, 100));
         const auto log_options = read_log_options(c);
+        const double focal_override = c.number("rectified_focal_px", 0, 0, 2000);
         c.finish();
         // One timestamped file per process start (see session_log.hpp). Never fatal.
         if (start_session_log("feature_tracker", log_options))
@@ -211,6 +212,7 @@ int main(int argc, char **argv) {
         double f, cx, cy, baseline;
         TrackerGeometry geometry;
         intrinsics(calibration, f, cx, cy, baseline, geometry);
+        if (focal_override > 0) f = focal_override; logf(LogLevel::Info, "calibration", "focal length used f=%.4f", f);
         write_runtime_calibration(device, calibration, geometry, imu_rotation, calibration_report);
         FrameGeometry frame_geometry;
         frame_geometry.f = f;

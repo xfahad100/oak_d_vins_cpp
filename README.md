@@ -66,3 +66,11 @@ Once a second `TRACK` also reports, for diagnosis: `acc_shake=` and `gyro_shake=
 ### Exposure in the log
 
 `TRACK` ends with `exposure_ms=` and `iso=`: the exposure time and sensor gain of the most recent frame, as the camera reports them with the depth frame. A long exposure smears corners while the camera turns (10 ms at 60 deg/s is about 4 pixels with this lens). Indoors the camera chose about 10 ms (logs of 7 Dec 2026); in daylight 0.2 ms (flight of 8 Dec 2026). `iso` reads 0 if the device does not pass the value on.
+
+### Focal length of the rectified picture (`rectified_focal_px`)
+
+The tracker turns pixel positions into directions for VINS with the focal length of the rectified picture. It works this value out from the device calibration (`rectified f=` in the start-up log). On the OAK-D-PRO used here that gives 266 px on the Pi, which cannot be right: the lens sees about 77 degrees across (raw focal length 399 px at 640x400) and the rectified picture has no black border.
+
+`rectified_focal_px` (`0` = off) replaces the computed value; `focal length used f=` in the start-up log shows what is in effect. With 266 px, VINS saw every angle about 1.5 times too large: it lost its tilt within 1-2 s of a 60 deg/s turn, and when allowed to estimate the camera-to-IMU placement itself it put the camera 0.84 m in front of the IMU. With 400 px that placement came out at 0.03 m, the camera spacing at 0.073-0.075 m (real: 0.075 m), and hand turns up to 150 deg/s held (bench tests of 7 Dec 2026).
+
+Open points: 400 is an estimate (redoing the calculation from the calibration data gives 400-436); the cause of the wrong computed value is not found; the principal point and the calibration report still come from the computed values.
