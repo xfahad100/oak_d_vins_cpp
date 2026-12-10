@@ -1,5 +1,38 @@
 An utility processing features tracking data from a Luxonis OAK-D camera and sending them to a modified version of VINS-Fusion. See https://ardupilot.org/copter/docs/common-vio-oak-d.html
 
+## Status of this branch (`apm_wiki_vnav`, 11 Dec 2026)
+
+Used with the matching branches of [VINS-Fusion](https://github.com/xfahad100/VINS-Fusion/tree/apm_wiki_vnav) and [mavlink-udp-proxy](https://github.com/xfahad100/mavlink-udp-proxy/tree/apm_wiki_vnav). Hardware used: OAK-D-PRO on a Raspberry Pi 4.
+
+Run: `./feature_tracker config/tracker.conf`. Tests without a camera: `sh tests/run.sh`.
+
+### What was improved
+
+| Area | Change | Setting |
+|---|---|---|
+| Geometry | **Focal length of the rectified picture can be set.** The computed value (266 px) was wrong for this camera; about 400 px is right. With 266 px every angle was 1.5 times too large for VINS and turning broke the estimate | `rectified_focal_px` |
+| Output | Protocol v2 packets (IMU, corners, status) with sequence and sensor time; gyro interpolated to the accelerometer's time; expired data rejected | |
+| Stereo | The right-image position comes from the left-right-checked disparity, so no second corner detection is needed | |
+| Far scenes | Sub-pixel disparity (1/8 px); corners without depth are sent too | `left_only_max` |
+| Load | At most a set number of corners per frame, those with depth first | `max_corners_sent` |
+| False corners | Corners at the picture edge can be left out (a corner on the black rectification strip read 0.27 m in flight); optional rules for near and bottom corners | `ignore_border_px`, `ignore_nearer_than_m`, `ignore_bottom_px` |
+| Logs | One log file per run. `TRACK` once a second: corner counts, survival, depth of the scene, IMU vibration (`acc_shake`, `gyro_shake`), exposure (`exposure_ms`, `iso`) | `log_*` |
+| Preview | MJPEG preview on port 8080 from its own thread, so a slow viewer cannot delay tracking | `preview_port` |
+| Calibration | The device calibration is written to JSON at start | `calibration_report_json` |
+
+### Current limitations
+
+- **The focal length is an estimate.** 400 px is within 400-436 px by recalculation from the calibration data, and fits what VINS estimates by itself. Why the built-in calculation gives 266 px is not found. The principal point and the calibration report still use the computed values.
+- **Late IMU samples are dropped.** Samples older than 0.1 s are thrown away. When the Pi stalls (0.6-2 s, at some point in the first 3 minutes after power-on) this leaves a hole in the IMU data and VINS resets. Passing the late samples on would avoid the reset; not done yet.
+- **Exposure is automatic.** Indoors the camera chose about 10 ms, which smears corners by about 4 px at 60 deg/s. There is no setting to cap it. In daylight it was 0.2 ms.
+- **Fast turns.** In hand tests most corners were lost above about 130 deg/s, and in one indoor test already at 60-75 deg/s.
+- **Depth range.** No depth nearer than about 0.3 m (95 px disparity). Far away the error grows with the square of distance: about 0.2 m at 5 m, 1.2 m at 12 m, 3 m at 20 m (for 0.25 px).
+- **Scenes not tested:** glass and mirrors (the depth is that of the reflection), repeating patterns such as rows of identical windows, water or spray on the lens, low light outdoors.
+- **One camera model.** Another device than the configured OAK-D-PRO is rejected. The IMU axis mapping is the nominal one; the device stores no IMU extrinsics.
+- It builds only where DepthAI is installed; the tests in `tests/` cover the parts that need no camera.
+
+Tested so far: bench tests by hand and one outdoor flight of 32 s (8 Dec 2026; 7 s of hover with position hold, ended by a serial-link dropout, not by the estimator). That is not flight qualification.
+
 ## 1. Prerequisites
 ### 1.1. **depthai-core**
 Tested with 2.25.0
@@ -24,7 +57,7 @@ Tested with 4.6
 
 ## 3. Run
 ```
-    ./feature_tracker
+    ./feature_tracker config/tracker.conf
 ```
 
 Both cameras target 120 features, matching the VNAV packet capacity. The
